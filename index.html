@@ -31,7 +31,7 @@
   :root{--kb:0px}
   main{padding:14px 14px calc(90px + env(safe-area-inset-bottom) + var(--kb));max-width:720px;margin:0 auto}
   nav{position:fixed;bottom:0;left:0;right:0;background:var(--blanco);border-top:1px solid var(--borde);display:flex;padding-bottom:env(safe-area-inset-bottom);z-index:5}
-  nav button{flex:1;border:0;background:none;padding:10px 4px 9px;font-size:12px;color:var(--gris);display:flex;flex-direction:column;align-items:center;gap:2px}
+  nav button{flex:1;min-width:0;border:0;background:none;padding:10px 2px 9px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--gris);display:flex;flex-direction:column;align-items:center;gap:2px}
   nav button .ico{font-size:20px;line-height:1}
   nav button.activo{color:var(--azul);font-weight:700}
   /* Componentes */
@@ -192,7 +192,7 @@ const firebaseConfig = {
   appId: "1:275450861884:web:00b38ecff8970d573ba639"
 };
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const DOMINIO_USUARIOS = 'gastosmp.app';   // usuario "manuel" → manuel@gastosmp.app (interno)
 const COL = { usuarios:'gastos_usuarios', catalogo:'gastos_catalogo', registros:'gastos_registros', config:'gastos_config', login:'gastos_login',
   apartados:'apartados_registros', cajaMov:'caja_chica_mov',
@@ -389,6 +389,7 @@ function iniciarApp(){
   suscribirApartados();
   suscribirCajaChica();
   suscribirBono();
+  suscribirCortes();
   armarNav();
   irA(esDueno() ? 'inicio' : 'capturar');
 }
@@ -416,8 +417,8 @@ function suscribirRegistros(){
 }
 
 /* ================= Navegación ================= */
-const NAV_DUENO = [['inicio','📊','Inicio'],['bono','🏆','Bono'],['capturar','➕','Capturar'],['gastos','📋','Gastos'],['mas','⚙️','Más']];
-const NAV_ENC   = [['capturar','➕','Capturar'],['mis','📋','Mis gastos'],['apartado','💵','Apartado'],['bono','🏆','Bono']];
+const NAV_DUENO = [['inicio','📊','Inicio'],['bono','🏆','Bono'],['capturar','➕','Capturar'],['gastos','📋','Gastos'],['cortes','🧾','Cortes'],['mas','⚙️','Más']];
+const NAV_ENC   = [['capturar','➕','Capturar'],['mis','📋','Mis gastos'],['cortes','🧾','Corte'],['apartado','💵','Apartado'],['bono','🏆','Bono']];
 function armarNav(){
   const items = esDueno()?NAV_DUENO:NAV_ENC;
   el('nav').innerHTML = items.map(([id,ico,t])=>`<button data-ir="${id}"><span class="ico">${ico}</span>${t}</button>`).join('');
@@ -433,6 +434,8 @@ function irA(p){
 function refrescar(que){
   const p=S.pantalla; if(!p) return;
   if(que==='bono' && el('miniBono')) pintarMiniBono();
+  if(que==='cortes' && el('miniCortes')) pintarMiniCortes();
+  if(p==='cortes'){ if(['cortes','apartados','config'].includes(que)) pintarCortes(); return; }
   if(p==='bono'){ if(que==='bono') pintarBono(false); return; }
   if((p==='bonofrases'||p==='bonobit') && que==='bono'){ if(el('fondoModal').classList.contains('oculto')) render(); return; }
   if(p==='capturar'){ if(que==='catalogo'||que==='config') renderOpcionesCaptura(); return; }
@@ -444,9 +447,10 @@ function refrescar(que){
 function render(){
   const f = { inicio:renderInicio, capturar:renderCapturar, gastos:renderGastos, mis:renderMis, mas:renderMas,
     catalogo:renderCatalogo, usuarios:renderUsuarios, unidades:renderUnidades, listas:renderListas, exportar:renderExportar,
-    apartado:renderApartado, cajachica:renderCajaChica, bono:renderBono, bonofrases:renderBonoFrases, bonobit:renderBonoBit }[S.pantalla];
+    apartado:renderApartado, cajachica:renderCajaChica, bono:renderBono, bonofrases:renderBonoFrases, bonobit:renderBonoBit, cortes:renderCortes }[S.pantalla];
   f && f();
   if(S.pantalla==='inicio' || S.pantalla==='capturar'){ el('contenido').insertAdjacentHTML('afterbegin','<div id="miniBono"></div>'); pintarMiniBono(); }
+  if(S.pantalla==='inicio' && esDueno()){ el('miniBono').insertAdjacentHTML('afterend','<div id="miniCortes"></div>'); pintarMiniCortes(); }
 }
 
 /* ================= CAPTURAR ================= */
@@ -2276,6 +2280,917 @@ function renderBonoBit(){
   });
 }
 
+/* ================= CORTES DE CAJA Y X COBRAR ================= */
+/* Regla del método:
+   - Cada nota X COBRAR se descuenta el día que se vende (corte de caja).
+   - Todo dinero que entra por una X COBRAR (de cualquier fecha) va al SOBRE DE COBRANZA, nunca a la caja.
+   - La tarjeta/transferencia se captura tal cual de la terminal/banco; la app resta sola los cobros de X COBRAR.
+   Efectivo esperado = ventas − tarjeta de ventas − transferencias de ventas − X COBRAR generadas
+                       − gastos pagados con "Efectivo caja" − apartado de créditos − retiros            */
+const CT = { dias:'corte_dias', notas:'corte_notas', cobros:'corte_cobros', retiros:'corte_retiros',
+  cortes:'corte_cortes', sobre:'corte_sobre', bit:'corte_bitacora' };
+const DIAS_ALERTA_XC = 3;            // notas X COBRAR con más días sin cobrar se marcan en rojo
+const TIPOS_RETIRO = ['Dueño recogió efectivo','Depósito a banco','Otro'];
+const ETQ_T = { ventas:'Ventas SICAR', tarjetaTerminal:'Tarjeta (terminal)', tarjetaCobros:'Tarjeta de cobros X COBRAR',
+  transfTotal:'Transferencias (total)', transfCobros:'Transferencias de cobros X COBRAR', xcobrar:'X COBRAR generadas',
+  gastos:'Gastos de caja', apartado:'Apartado de créditos', retiros:'Retiros' };
+const C = { tab:'dia', suc:'', fecha:null, dia:null, dias:[], notas:[], cobros:[], retiros:[], cortes:[], sobres:[],
+  diaDoc:undefined, notasDia:[], diaKey:null, unsubDia:null };
+
+function cSuc(){ return esDueno() ? (C.suc || sucursalesTienda()[0] || '') : (S.perfil.sucursal||''); }
+function rangoFechas(a,b){ const out=[], d=new Date(a+'T12:00:00'), fin=new Date(b+'T12:00:00'); while(d<=fin && out.length<120){ out.push(isoDe(d)); d.setDate(d.getDate()+1); } return out; }
+function esDomingo(f){ return new Date(f+'T12:00:00').getDay()===0; }
+function diasDesde(f){ return Math.max(0, Math.round((new Date(hoy()+'T12:00:00')-new Date(f+'T12:00:00'))/864e5)); }
+function fCorta(f){ const [,m,d]=f.split('-'); return `${d}/${m}`; }
+function quien(){ return {creadoPor:S.user.uid, usuario:miUsuario(), creadoPorNombre:S.perfil.nombre||usuarioDeEmail(S.user.email)}; }
+function miNombre(){ return S.perfil.nombre||miUsuario(); }
+const suma = (arr,k) => r2(arr.reduce((s,x)=>s+(Number(typeof k==='function'?k(x):x[k])||0),0));
+function difHtml(d){
+  if(d==null) return '';
+  if(Math.abs(d)<0.01) return `<b style="color:var(--verde)">cuadra</b>`;
+  return d<0 ? `<b style="color:var(--rojo)">faltan ${$$(-d)}</b>` : `<b style="color:var(--ambar)">sobran ${$$(d)}</b>`;
+}
+function bitCorte(b, corteId, sucursal, accion, detalle, cambios, motivo){
+  b.set(db.collection(CT.bit).doc(), {corteId:corteId||'', sucursal:sucursal||'', accion, detalle:detalle||'', cambios:cambios||[],
+    motivo:motivo||'', uid:S.user.uid, nombre:miNombre(), creadoEn:TS()});
+}
+let _ctErr=false;
+function avisoCortes(q,err){ console.warn('cortes',q,err); if(!_ctErr){ _ctErr=true; toast('Cortes: '+errorTexto(err)+' (¿ya publicaste las reglas de cortes?)',6000); } }
+
+/* ---------- Suscripciones ---------- */
+function suscribirCortes(){
+  Object.assign(C,{dias:[],notas:[],cobros:[],retiros:[],cortes:[],sobres:[],diaDoc:undefined,notasDia:[],diaKey:null,dia:null,fecha:null});
+  if(!esDueno() && !S.perfil.sucursal) return;
+  const q=c=>{ const x=db.collection(c); return esDueno()?x:x.where('sucursal','==',S.perfil.sucursal); };
+  const sub=(key,query,orden)=>S.listeners.push(query.onSnapshot({includeMetadataChanges:true}, snap=>{
+    C[key]=snap.docs.map(d=>({id:d.id,...d.data(),_subir:d.metadata.hasPendingWrites}));
+    if(orden) C[key].sort(orden);
+    refrescar('cortes');
+  }, err=>avisoCortes(key,err)));
+  const porFecha=(a,b)=>(a.fecha||'').localeCompare(b.fecha||'');
+  sub('dias',    q(CT.dias).where('corteId','==',''), porFecha);
+  sub('notas',   q(CT.notas).where('abierta','==',true), (a,b)=>porFecha(a,b)||String(a.folio).localeCompare(String(b.folio)));
+  sub('cobros',  q(CT.cobros).where('verificado','==',false), porFecha);
+  sub('retiros', q(CT.retiros).where('corteId','==',''), porFecha);
+  sub('cortes',  q(CT.cortes), (a,b)=>(b.hasta||'').localeCompare(a.hasta||'')||((b.creadoEn?.seconds||9e9)-(a.creadoEn?.seconds||9e9)));
+  sub('sobres',  q(CT.sobre), (a,b)=>(b.fecha||'').localeCompare(a.fecha||'')||((b.creadoEn?.seconds||9e9)-(a.creadoEn?.seconds||9e9)));
+  S.listeners.push(()=>{ if(C.unsubDia){ C.unsubDia(); C.unsubDia=null; } C.diaKey=null; });
+}
+function suscribirDia(suc, fecha){
+  const key=`${suc}_${fecha}`;
+  if(C.diaKey===key) return;
+  if(C.unsubDia){ C.unsubDia(); C.unsubDia=null; }
+  C.diaKey=key; C.diaDoc=undefined; C.notasDia=[];
+  const u1=db.collection(CT.dias).doc(key).onSnapshot(s=>{ C.diaDoc = s.exists?{id:s.id,...s.data()}:null; pintarDia(true); },
+    err=>{ C.diaDoc=null; avisoCortes('día',err); pintarDia(true); });
+  const u2=db.collection(CT.notas).where('sucursal','==',suc).where('fecha','==',fecha).onSnapshot({includeMetadataChanges:true}, s=>{
+    C.notasDia=s.docs.map(d=>({id:d.id,...d.data(),_subir:d.metadata.hasPendingWrites})).sort((a,b)=>String(a.folio).localeCompare(String(b.folio)));
+    pintarDia(false);
+  }, err=>avisoCortes('notas del día',err));
+  C.unsubDia=()=>{ u1(); u2(); };
+}
+/* Una nota puede venir del listener de abiertas o del de su día: la versión más reciente gana. */
+function notaPorId(id){ return C.notas.find(n=>n.id===id) || C.notasDia.find(n=>n.id===id); }
+
+/* ---------- Pantalla ---------- */
+function renderCortes(){
+  if(!esDueno() && !S.perfil.sucursal){ el('contenido').innerHTML=`<div class="aviso">Tu usuario no tiene sucursal asignada. Pídele al dueño que la asigne en Usuarios.</div>`; return; }
+  if(esDueno() && !sucursalesTienda().includes(C.suc)) C.suc=sucursalesTienda()[0]||'';
+  const tabs=[['dia','Día'],['xc','X cobrar'],['cortes','Cortes']].concat(esDueno()?[['sobre','Sobre']]:[]);
+  el('contenido').innerHTML = `
+    ${esDueno()?`<div class="segmento" id="ctSuc" style="margin-bottom:8px">${sucursalesTienda().map(s=>`<button type="button" data-s="${esc(s)}" class="${s===C.suc?'sel':''}">${esc(s)}</button>`).join('')}</div>`:''}
+    <div class="segmento" id="ctTab" style="margin-bottom:12px">${tabs.map(([k,t])=>`<button type="button" data-t="${k}" class="${k===C.tab?'sel':''}">${t}</button>`).join('')}</div>
+    <div id="ctCuerpo"></div>`;
+  el('ctTab').querySelectorAll('button').forEach(b=>b.onclick=()=>{ C.tab=b.dataset.t; renderCortes(); });
+  el('ctSuc')&&el('ctSuc').querySelectorAll('button').forEach(b=>b.onclick=()=>{ C.suc=b.dataset.s; C.dia=null; renderCortes(); });
+  if(C.tab==='dia') renderDiaTab(); else pintarCortes();
+}
+function pintarCortes(){
+  if(S.pantalla!=='cortes' || !el('ctCuerpo')) return;
+  ({dia:()=>pintarDia(false), xc:pintarXC, cortes:pintarListaCortes, sobre:pintarSobre})[C.tab]?.();
+}
+
+/* ---------- Pestaña DÍA ---------- */
+function renderDiaTab(){
+  if(!C.fecha || (!C.dia?._sucio && C.fecha<hoy() && C._fechaAuto)) { C.fecha=hoy(); C._fechaAuto=true; }
+  const suc=cSuc(), key=`${suc}_${C.fecha}`;
+  if(!C.dia || C.dia._key!==key) C.dia={_key:key, ventas:'', tarjeta:'', transf:'', _sucio:false};
+  el('ctCuerpo').innerHTML = `
+    <div class="tarjeta">
+      <div class="fila abajo">
+        <div><label for="dFecha" style="margin-top:0">Fecha</label><input id="dFecha" type="date" value="${esc(C.fecha)}" max="${hoy()}"></div>
+        <div><label style="margin-top:0">Sucursal</label><div class="campoFijo">${esc(suc)}</div></div>
+      </div>
+      <div id="dLock"></div>
+      <label for="dVentas">Ventas del día (reporte SICAR)</label>
+      <input id="dVentas" class="monto" inputmode="decimal" placeholder="$0.00">
+      <div id="dVentasHint" class="sub" style="margin:4px 2px 0"></div>
+      <div class="fila">
+        <div><label for="dTarjeta">Tarjeta (cierre de terminal)</label><input id="dTarjeta" inputmode="decimal" placeholder="$0.00"></div>
+        <div><label for="dTransf">Transferencias</label><input id="dTransf" inputmode="decimal" placeholder="$0.00"></div>
+      </div>
+      <p class="sub" style="margin:6px 2px 0">Captura los totales tal cual vienen. Si ahí entraron pagos de notas X COBRAR, la app los resta sola.</p>
+      <button class="btn" id="dGuardar">Guardar día</button>
+      <div class="error" id="dErr"></div>
+    </div>
+    <div class="titulo">X COBRAR de este día</div>
+    <div id="dNotas"></div>
+    <button class="btn sec" id="dNota" style="margin-top:4px">+ Nota X COBRAR</button>
+    <div class="titulo" style="margin-top:18px">Retiros de caja de este día</div>
+    <div id="dRet"></div>
+    <button class="btn sec" id="dRetiro" style="margin-top:4px">+ Registrar retiro</button>`;
+  el('dFecha').onchange=e=>{ if(!e.target.value) return; C.fecha=e.target.value; C._fechaAuto=(C.fecha===hoy()); C.dia=null; renderDiaTab(); };
+  [['dVentas','ventas'],['dTarjeta','tarjeta'],['dTransf','transf']].forEach(([id,k])=>el(id).addEventListener('input',e=>{ C.dia[k]=e.target.value; C.dia._sucio=true; }));
+  el('dGuardar').onclick=guardarDia;
+  el('dNota').onclick=()=>modalNota(null, C.fecha);
+  el('dRetiro').onclick=()=>modalRetiro(C.fecha);
+  suscribirDia(suc, C.fecha);
+  pintarDia(true);
+}
+function diaBloqueado(){ return !!(C.diaDoc && C.diaDoc.corteId); }
+function pintarDia(docLlego){
+  if(C.tab!=='dia' || !el('dNotas')) return;
+  const suc=cSuc(), f=C.dia, d=C.diaDoc;
+  // Llenar el formulario una vez que se sabe si el día ya existe (sin pisar lo que se está escribiendo)
+  if(docLlego && d!==undefined && !f._sucio){
+    const bv=(typeof B!=='undefined' && B.ventas||[]).find(v=>v.id===f._key);
+    if(d){ f.ventas=String(d.ventas??''); f.tarjeta=d.tarjeta?String(d.tarjeta):''; f.transf=d.transferencias?String(d.transferencias):''; }
+    else if(bv){ f.ventas=String(bv.venta); }
+    f._deBono = !d && !!bv;
+    el('dVentas').value=f.ventas; el('dTarjeta').value=f.tarjeta; el('dTransf').value=f.transf;
+  }
+  el('dVentasHint').textContent = d===undefined ? 'Cargando…' : (f._deBono ? 'Tomado de tu captura de ventas del Bono. Revísalo y guarda.' : (d ? `Capturado por ${d.creadoPorNombre||''}${d.editadoPor?' · editado por '+d.editadoPor:''}` : ''));
+  const lock=diaBloqueado();
+  ['dVentas','dTarjeta','dTransf'].forEach(id=>el(id).disabled=lock);
+  el('dGuardar').classList.toggle('oculto', lock);
+  const corte = lock ? C.cortes.find(c=>c.id===d.corteId) : null;
+  el('dLock').innerHTML = lock ? `<div class="aviso" style="margin:12px 0 0">Este día ya está en el corte ${corte?`del ${fCorta(corte.desde)} al ${fCorta(corte.hasta)} (${corte.estado==='cerrado'?'cerrado':'en revisión'})`:''}. ${esDueno()?'Corrígelo desde el corte (Cortes → tócalo → Días del corte).':'Si hay un error, avísale al dueño.'}</div>` : '';
+  // Notas del día
+  const notas=C.notasDia.map(n=>notaPorId(n.id)||n), vivas=notas.filter(n=>n.estado!=='cancelada');
+  el('dNotas').innerHTML = (notas.length ? notas.map(n=>htmlNota(n)).join('') : `<div class="vacio" style="padding:14px">Sin notas X COBRAR este día.</div>`)
+    + (vivas.length ? `<div class="resumen" style="margin-top:4px"><span>${vivas.length} nota${vivas.length===1?'':'s'}</span><b>${$$(suma(vivas,'monto'))}</b></div>` : '');
+  conectarNotas(el('dNotas'));
+  // Retiros del día (los que ya están en un corte se ven en el corte)
+  const ret=C.retiros.filter(r=>r.sucursal===suc && r.fecha===C.fecha);
+  el('dRet').innerHTML = ret.length ? ret.map(htmlRetiro).join('') : `<div class="vacio" style="padding:14px">Sin retiros sin corte este día.</div>`;
+  el('dRet').querySelectorAll('[data-ret]').forEach(n=>n.onclick=()=>detalleRetiro(n.dataset.ret));
+}
+function guardarDia(){
+  const f=C.dia, e=el('dErr'); e.textContent='';
+  if(C.diaDoc===undefined) return e.textContent='Espera a que cargue el día.';
+  if(diaBloqueado()) return e.textContent='Este día ya tiene corte.';
+  const ventas=parseMonto(f.ventas), tarjeta=montoOpc(f.tarjeta), transf=montoOpc(f.transf);
+  if(!(ventas>=0)) return e.textContent='Escribe las ventas del día (aunque sea 0).';
+  if(!(tarjeta>=0) || !(transf>=0)) return e.textContent='Revisa tarjeta y transferencias: deben ser números.';
+  const suc=cSuc(), id=`${suc}_${C.fecha}`, previo=C.diaDoc;
+  const datos={sucursal:suc, fecha:C.fecha, mes:mesDe(C.fecha), ventas:r2(ventas), tarjeta:r2(tarjeta), transferencias:r2(transf), corteId:'', actualizadoEn:TS()};
+  if(previo) Object.assign(datos,{editadoPor:miNombre()}); else Object.assign(datos,quien(),{creadoEn:TS()});
+  db.collection(CT.dias).doc(id).set(datos,{merge:true}).catch(err=>toast('No se guardó el día: '+errorTexto(err),6000));
+  f._sucio=false; f._deBono=false;
+  toast(previo?'Día actualizado ✓':'Día guardado ✓');
+}
+
+/* ---------- Notas X COBRAR ---------- */
+function chipsNota(n){
+  if(n.estado==='cancelada') return '<span class="chip gris">cancelada</span>';
+  if(n.saldo>0.004) return `<span class="chip pendiente">${n.cobrado>0?'abonada':'por cobrar'}</span>`;
+  return n.abierta ? '<span class="chip aprobado">cobrada</span><span class="chip gris">falta verificar</span>' : '<span class="chip aprobado">verificada</span>';
+}
+function htmlNota(n, extra=''){
+  const cancel=n.estado==='cancelada', dias=diasDesde(n.fecha);
+  const sub=[fechaCorta(n.fecha), n.unidad, n.cliente].filter(Boolean).map(esc).join(' · ');
+  return `<div class="item" data-nota="${esc(n.id)}" style="cursor:pointer"><div class="cuerpo">
+    <div class="linea1"><span>Nota #${esc(n.folio)}</span><span class="imp">${cancel?`<s>${$$(n.monto)}</s>`:$$(n.monto)}</span></div>
+    <div class="linea2">${sub}${!cancel&&n.saldo>0.004&&n.cobrado>0?` · resta <b>${$$(n.saldo)}</b>`:''}${!cancel&&n.saldo>0.004&&dias>DIAS_ALERTA_XC?` · <b style="color:var(--rojo)">${dias} días</b>`:''}</div>
+    <div style="margin-top:6px">${chipsNota(n)}${n._subir?'<span class="chip subir">por subir</span>':''}</div>${extra}</div></div>`;
+}
+function conectarNotas(cont){ cont.querySelectorAll('[data-nota]').forEach(x=>x.onclick=()=>detalleNota(x.dataset.nota)); }
+function htmlUnidadesSel(sel){
+  const us=(S.config.unidades||[]).filter(u=>u.activo!==false || u.id===sel);
+  return us.length ? us.map(u=>`<button type="button" class="opcion ${u.id===sel?'sel':''}" data-u="${u.id}">${esc(nombreUnidad(u))}</button>`).join('')
+    : `<div class="vacio" style="grid-column:1/-1;padding:8px">No hay unidades dadas de alta.</div>`;
+}
+async function diaCortado(suc, fecha){
+  const key=`${suc}_${fecha}`;
+  if(C.diaKey===key && C.diaDoc!==undefined) return C.diaDoc && C.diaDoc.corteId ? C.diaDoc.corteId : '';
+  if(C.dias.find(d=>d.id===key)) return '';
+  try{ const s=await db.collection(CT.dias).doc(key).get(); return s.exists ? (s.data().corteId||'') : ''; }catch(e){ return ''; }
+}
+async function folioDuplicado(suc, folio, idActual){
+  const local=[...C.notas,...C.notasDia].find(n=>n.sucursal===suc && String(n.folio)===folio && n.id!==idActual && n.estado!=='cancelada');
+  if(local) return local;
+  try{
+    const s=await Promise.race([db.collection(CT.notas).where('sucursal','==',suc).where('folio','==',folio).get(), new Promise((_,r)=>setTimeout(()=>r('t'),3500))]);
+    const d=s.docs.find(x=>x.id!==idActual && x.data().estado!=='cancelada'); return d ? {id:d.id,...d.data()} : null;
+  }catch(e){ return null; }   // sin señal: no se puede revisar, se deja pasar
+}
+function modalNota(id, fecha){
+  const n = id ? notaPorId(id) : null;
+  if(n && !esDueno() && (n.corteId || n.cobrado>0)) return toast(n.cobrado>0?'La nota ya tiene cobros: bórralos primero o avisa al dueño.':'La nota ya está en un corte: avisa al dueño.',4000);
+  const f={folio:n?String(n.folio):'', monto:n?String(n.monto):'', unidadId:n?n.unidadId||'':'', cliente:n?n.cliente||'':'', fecha:n?n.fecha:(fecha||hoy())};
+  const pideMotivo = n && esDueno() && (n.corteId || n.cobrado>0);
+  abrirModal(`<h2>${n?'Editar nota X COBRAR':'Nueva nota X COBRAR'}</h2>
+    <p class="sub" style="margin:0">${esc(cSuc())}</p>
+    <div class="fila">
+      <div><label for="nFolio">Folio SICAR</label><input id="nFolio" inputmode="numeric" value="${esc(f.folio)}" placeholder="4521"></div>
+      <div><label for="nMonto">Monto</label><input id="nMonto" inputmode="decimal" value="${esc(f.monto)}" placeholder="$0.00"></div>
+    </div>
+    <label>Unidad que la lleva</label>
+    <div class="rejilla" id="nUnid">${htmlUnidadesSel(f.unidadId)}</div>
+    <label for="nCliente">Cliente (opcional)</label><input id="nCliente" value="${esc(f.cliente)}" placeholder="Solo si es frecuente o tardará en pagar">
+    <label for="nFecha">Fecha de la venta</label><input id="nFecha" type="date" value="${esc(f.fecha)}" max="${hoy()}">
+    ${pideMotivo?`<label for="nMotivo">Motivo del cambio (queda registrado)</label><input id="nMotivo">`:''}
+    <div class="error" id="nErr"></div>
+    <div class="fila"><button class="btn sec" id="nNo">Cancelar</button><button class="btn" id="nSi">${n?'Guardar':'Agregar nota'}</button></div>`);
+  el('nUnid').querySelectorAll('[data-u]').forEach(b=>b.onclick=()=>{ f.unidadId = f.unidadId===b.dataset.u ? '' : b.dataset.u; el('nUnid').querySelectorAll('[data-u]').forEach(x=>x.classList.toggle('sel',x.dataset.u===f.unidadId)); });
+  el('nNo').onclick=cerrarModal;
+  setTimeout(()=>{ if(!n) el('nFolio')?.focus(); },80);
+  el('nSi').onclick=async()=>{
+    const e=el('nErr'); e.textContent='';
+    const folio=el('nFolio').value.trim().replace(/^#/,''), monto=parseMonto(el('nMonto').value), fch=el('nFecha').value, suc=n?n.sucursal:cSuc();
+    if(!folio) return e.textContent='Escribe el folio de la nota.';
+    if(!(monto>0)) return e.textContent='Escribe el monto de la nota.';
+    if(!fch || fch>hoy()) return e.textContent='Revisa la fecha.';
+    if(n && monto < (n.cobrado||0)-0.004) return e.textContent=`Ya se cobraron ${$$(n.cobrado)}: el monto no puede ser menor.`;
+    const motivo = pideMotivo ? el('nMotivo').value.trim() : '';
+    if(pideMotivo && motivo.length<4) return e.textContent='Escribe el motivo del cambio.';
+    el('nSi').disabled=true;
+    if(!n || fch!==n.fecha){
+      const cid=await diaCortado(suc,fch);
+      if(cid && !esDueno()){ el('nSi').disabled=false; return e.textContent='Ese día ya tiene corte. Avisa al dueño.'; }
+    }
+    const dup=await folioDuplicado(suc, folio, n&&n.id);
+    if(dup && !(await confirmar('Folio repetido',`Ya existe la nota #${folio} del ${fechaCorta(dup.fecha)} por ${$$(dup.monto)}. ¿Guardar de todos modos?`,'Guardar','verde'))) return;
+    const u=unidadPorId(f.unidadId);
+    const datos={folio, monto:r2(monto), cliente:el('nCliente').value.trim(), unidadId:u?u.id:'', unidad:u?nombreUnidad(u):'', fecha:fch, mes:mesDe(fch), actualizadoEn:TS()};
+    const b=db.batch();
+    if(n){
+      datos.saldo=r2(monto-(n.cobrado||0)); datos.estado = datos.saldo<=0.004 ? 'liquidada' : (n.cobrado>0?'abonada':'pendiente');
+      b.update(db.collection(CT.notas).doc(n.id), datos);
+      if(pideMotivo || n.corteId){
+        const cambios=[['folio','Folio'],['monto','Monto'],['fecha','Fecha'],['unidad','Unidad'],['cliente','Cliente']]
+          .filter(([k])=>String(n[k]??'')!==String(datos[k]??'')).map(([k,t])=>({campo:t, antes:String(n[k]??''), despues:String(datos[k]??'')}));
+        bitCorte(b, n.corteId||'', n.sucursal, 'Editó nota X COBRAR', `Nota #${n.folio}`, cambios, motivo);
+      }
+    } else {
+      Object.assign(datos,{sucursal:suc, saldo:r2(monto), cobrado:0, estado:'pendiente', abierta:true, corteId:'', ...quien(), creadoEn:TS()});
+      b.set(db.collection(CT.notas).doc(), datos);
+    }
+    b.commit().catch(err=>toast('No se guardó la nota: '+errorTexto(err),6000));
+    cerrarModal(); toast(n?'Nota actualizada ✓':`Nota #${folio} agregada ✓ ${$$(monto)}`);
+    if(n && n.corteId) toast('La nota está en un corte: recalcúlalo desde Cortes → Editar.',5000);
+  };
+}
+async function detalleNota(id){
+  const n=notaPorId(id); if(!n) return;
+  const vivo = n.estado!=='cancelada';
+  abrirModal(`<h2>Nota #${esc(n.folio)} · ${$$(n.monto)}</h2>
+    <div style="margin-bottom:8px">${chipsNota(n)}</div>
+    <div class="det">
+      <div><span>Fecha</span><span>${fechaCorta(n.fecha)} · hace ${diasDesde(n.fecha)} día${diasDesde(n.fecha)===1?'':'s'}</span></div>
+      <div><span>Sucursal</span><span>${esc(n.sucursal)}</span></div>
+      ${n.unidad?`<div><span>Unidad</span><span>${esc(n.unidad)}</span></div>`:''}
+      ${n.cliente?`<div><span>Cliente</span><span>${esc(n.cliente)}</span></div>`:''}
+      <div><span>Cobrado</span><span>${$$(n.cobrado||0)}</span></div>
+      <div><span>Saldo</span><span><b>${$$(vivo?n.saldo:0)}</b></span></div>
+      ${n.motivoCancel?`<div><span>Motivo de cancelación</span><span>${esc(n.motivoCancel)}</span></div>`:''}
+      <div><span>Registró</span><span>${esc(n.creadoPorNombre||'')}</span></div>
+    </div>
+    <div class="titulo" style="margin-top:12px">Pagos</div><div id="nCobros"><div class="vacio" style="padding:10px">Cargando…</div></div>
+    ${vivo&&n.saldo>0.004?`<button class="btn verde" id="nLiq">Liquidar en efectivo ${$$(n.saldo)}</button><button class="btn sec" id="nPago">Abono, tarjeta, transferencia o gastos</button>`:''}
+    <div class="fila">${vivo?`<button class="btn sec" id="nEdit">Editar</button>`:''}${vivo&&!(n.cobrado>0)?`<button class="btn peligro" id="nCancel">Cancelar nota</button>`:''}</div>
+    <button class="btn sec" id="nCerrar">Cerrar</button>`);
+  el('nCerrar').onclick=cerrarModal;
+  el('nLiq')&&(el('nLiq').onclick=()=>liquidarEfectivo(n.id));
+  el('nPago')&&(el('nPago').onclick=()=>modalCobro(n.id));
+  el('nEdit')&&(el('nEdit').onclick=()=>modalNota(n.id));
+  el('nCancel')&&(el('nCancel').onclick=()=>cancelarNota(n.id));
+  let q=db.collection(CT.cobros).where('notaId','==',n.id); if(!esDueno()) q=q.where('sucursal','==',n.sucursal);
+  try{
+    const s=await q.get(); if(!el('nCobros')) return;
+    const cobros=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.fecha||'').localeCompare(b.fecha||''));
+    el('nCobros').innerHTML = cobros.length ? cobros.map(c=>`<div class="item" data-cob="${esc(c.id)}" style="cursor:pointer"><div class="cuerpo">
+      <div class="linea1"><span>${fechaCorta(c.fecha)}</span><span class="imp">${$$(c.aplicado)}</span></div>
+      <div class="linea2">${htmlDesglosePago(c)}</div>
+      <div style="margin-top:6px">${c.verificado?'<span class="chip aprobado">verificado</span>':'<span class="chip pendiente">por verificar</span>'}${c.corteId?'<span class="chip gris">en corte</span>':''}</div></div></div>`).join('')
+      : `<div class="vacio" style="padding:10px">Sin pagos todavía.</div>`;
+    el('nCobros').querySelectorAll('[data-cob]').forEach(x=>x.onclick=()=>{ const c=cobros.find(y=>y.id===x.dataset.cob); borrarCobro(c); });
+  }catch(err){ if(el('nCobros')) el('nCobros').innerHTML=`<div class="error">${esc(errorTexto(err))}</div>`; }
+}
+function htmlDesglosePago(c){
+  const p=[];
+  if(c.efectivo>0) p.push(`efectivo ${$$(c.efectivo)}`);
+  if(c.tarjeta>0) p.push(`tarjeta ${$$(c.tarjeta)}`);
+  if(c.transferencia>0) p.push(`transferencia ${$$(c.transferencia)}`);
+  (c.gastos||[]).forEach(g=>p.push(`${esc(g.conceptoNombre)} ${$$(g.monto)}`));
+  return p.join(' · ')+(c.creadoPorNombre?` · registró ${esc(c.creadoPorNombre)}`:'');
+}
+async function cancelarNota(id){
+  const n=notaPorId(id); if(!n) return;
+  if(n.cobrado>0) return toast('La nota tiene pagos: no se puede cancelar.');
+  if(n.corteId && !esDueno()) return toast('La nota ya está en un corte: avisa al dueño.');
+  abrirModal(`<h2>Cancelar nota #${esc(n.folio)}</h2><p class="sub">Úsalo cuando el cliente no se quedó con el material y se hizo la devolución en SICAR.</p>
+    <label for="xMot">Motivo</label><input id="xMot" placeholder="Ej. cliente rechazó el material, devolución en SICAR">
+    <div class="error" id="xErr"></div>
+    <div class="fila"><button class="btn sec" id="xNo">Volver</button><button class="btn peligro" id="xSi">Cancelar nota</button></div>`);
+  el('xNo').onclick=()=>detalleNota(id);
+  el('xSi').onclick=()=>{
+    const mot=el('xMot').value.trim(); if(mot.length<4) return el('xErr').textContent='Escribe el motivo.';
+    const b=db.batch();
+    b.update(db.collection(CT.notas).doc(n.id),{estado:'cancelada', abierta:false, saldo:0, motivoCancel:mot, canceladaPor:miNombre(), actualizadoEn:TS()});
+    if(n.corteId) bitCorte(b, n.corteId, n.sucursal, 'Canceló nota X COBRAR', `Nota #${n.folio} · ${$$(n.monto)}`, [], mot);
+    b.commit().catch(e=>toast(errorTexto(e),5000));
+    cerrarModal(); toast(n.corteId?'Nota cancelada. Recalcula su corte desde Cortes → Editar.':'Nota cancelada',4500);
+  };
+}
+
+/* ---------- Cobros de X COBRAR ---------- */
+async function liquidarEfectivo(id){
+  const n=notaPorId(id); if(!n) return;
+  if(!(await confirmar(`Liquidar nota #${n.folio}`,`Se registra un pago en efectivo de ${$$(n.saldo)}. Ese dinero va al sobre de cobranza, no a la caja.`,'Liquidar','verde'))) return;
+  guardarCobro(n,{efectivo:n.saldo, tarjeta:0, transferencia:0, gastos:[]});
+}
+function conceptosGastoCobro(){
+  const lista=conceptosVisibles().filter(c=>c.grupo==='Operación' || !c.grupo);
+  return lista.sort((a,b)=>(b.pideUnidadKm?1:0)-(a.pideUnidadKm?1:0));
+}
+function modalCobro(id){
+  const n=notaPorId(id); if(!n) return;
+  const conceptos=conceptosGastoCobro();
+  const f={ef:String(n.saldo), tj:'', tr:'', gastos:[]};
+  abrirModal(`<h2>Pago de nota #${esc(n.folio)}</h2>
+    <p class="sub" style="margin:0">Saldo ${$$(n.saldo)}${n.unidad?' · '+esc(n.unidad):''}</p>
+    <label for="pEf">Efectivo recibido (va al sobre)</label><input id="pEf" class="monto" inputmode="decimal" value="${esc(f.ef)}">
+    <div class="fila">
+      <div><label for="pTj">Tarjeta</label><input id="pTj" inputmode="decimal" placeholder="$0.00"></div>
+      <div><label for="pTr">Transferencia</label><input id="pTr" inputmode="decimal" placeholder="$0.00"></div>
+    </div>
+    <label>Gastos que el chofer pagó con el dinero de la nota</label>
+    <div id="pGastos"></div>
+    <button class="btn sec chico" id="pAddG" type="button" style="margin-top:6px">+ Agregar gasto descontado</button>
+    <div id="pRes" class="tarjeta" style="margin:14px 0 0;background:var(--fondo)"></div>
+    <div class="error" id="pErr"></div>
+    <div class="fila"><button class="btn sec" id="pNo">Cancelar</button><button class="btn" id="pSi">Registrar pago</button></div>`);
+  const leer=()=>({ef:montoOpc(el('pEf').value), tj:montoOpc(el('pTj').value), tr:montoOpc(el('pTr').value),
+    g:f.gastos.map(g=>({...g, m:montoOpc(g.monto)}))});
+  const pintarRes=()=>{
+    const x=leer(), gs=r2(x.g.reduce((s,g)=>s+(g.m||0),0)), ap=r2((x.ef||0)+(x.tj||0)+(x.tr||0)+gs), resta=r2(n.saldo-ap);
+    el('pRes').innerHTML=`<table class="tabla">
+      ${gs?`<tr><td>Gastos descontados</td><td class="n">${$$(gs)}</td></tr>`:''}
+      <tr><td>Se aplica a la nota</td><td class="n">${$$(ap)}</td></tr>
+      <tr class="total"><td>${resta<-0.004?'<span style="color:var(--rojo)">Excede el saldo</span>':'Saldo que queda'}</td><td class="n" style="${resta<-0.004?'color:var(--rojo)':''}">${$$(Math.abs(resta)<0.005?0:resta)}</td></tr></table>`;
+  };
+  const pintarGastos=()=>{
+    el('pGastos').innerHTML = f.gastos.map((g,i)=>`<div class="fila abajo" style="margin-top:6px">
+      <div style="flex:2"><select data-gc="${i}">${conceptos.map(c=>`<option value="${c.id}" ${c.id===g.conceptoId?'selected':''}>${esc(c.nombre)}</option>`).join('')}</select></div>
+      <div><input data-gm="${i}" inputmode="decimal" placeholder="$0.00" value="${esc(g.monto)}"></div>
+      <button type="button" class="btn chico peligro" data-gx="${i}" style="flex:none" aria-label="Quitar">✕</button></div>`).join('');
+    el('pGastos').querySelectorAll('[data-gc]').forEach(s=>s.onchange=e=>{ f.gastos[+e.target.dataset.gc].conceptoId=e.target.value; });
+    el('pGastos').querySelectorAll('[data-gm]').forEach(s=>s.oninput=e=>{
+      const g=f.gastos[+e.target.dataset.gm], antes=montoOpc(g.monto)||0; g.monto=e.target.value;
+      // al descontar un gasto, el efectivo recibido baja lo mismo (si no lo han tocado a mano)
+      if(!f._efManual){ const nv=r2(montoOpc(el('pEf').value)+antes-(montoOpc(g.monto)||0)); el('pEf').value = nv>0?String(nv):'0'; }
+      pintarRes(); });
+    el('pGastos').querySelectorAll('[data-gx]').forEach(b=>b.onclick=()=>{
+      const g=f.gastos[+b.dataset.gx]; if(!f._efManual){ el('pEf').value=String(r2(montoOpc(el('pEf').value)+(montoOpc(g.monto)||0))); }
+      f.gastos.splice(+b.dataset.gx,1); pintarGastos(); pintarRes(); });
+  };
+  el('pEf').addEventListener('input',()=>{ f._efManual=true; pintarRes(); });
+  ['pTj','pTr'].forEach(i=>el(i).addEventListener('input',e=>{
+    if(!f._efManual){ const x=leer(), gs=x.g.reduce((s,g)=>s+(g.m||0),0); el('pEf').value=String(Math.max(0,r2(n.saldo-(x.tj||0)-(x.tr||0)-gs))); }
+    pintarRes(); }));
+  el('pAddG').onclick=()=>{ if(!conceptos.length) return toast('No hay conceptos de gasto disponibles.'); f.gastos.push({conceptoId:conceptos[0].id, monto:''}); pintarGastos(); el('pGastos').querySelector(`[data-gm="${f.gastos.length-1}"]`)?.focus(); };
+  el('pNo').onclick=()=>detalleNota(id);
+  el('pSi').onclick=()=>{
+    const x=leer(), e=el('pErr'); e.textContent='';
+    if([x.ef,x.tj,x.tr].some(v=>!(v>=0)) || x.g.some(g=>!(g.m>0))) return e.textContent='Revisa los montos: deben ser números mayores a cero.';
+    guardarCobro(n,{efectivo:x.ef, tarjeta:x.tj, transferencia:x.tr, gastos:x.g.map(g=>({conceptoId:g.conceptoId, monto:g.m}))}, e);
+  };
+  pintarGastos(); pintarRes();
+}
+function guardarCobro(n, p, errEl){
+  const fail=m=>{ if(errEl) errEl.textContent=m; else toast(m,5000); };
+  const ef=r2(p.efectivo||0), tj=r2(p.tarjeta||0), tr=r2(p.transferencia||0);
+  const gastos=(p.gastos||[]).map(g=>{ const c=conceptoPorId(g.conceptoId); return {conceptoId:g.conceptoId, conceptoNombre:c?c.nombre:'Gasto', grupo:c?c.grupo:'Operación', monto:r2(g.monto)}; });
+  const gTot=suma(gastos,'monto'), aplicado=r2(ef+tj+tr+gTot);
+  if(!(aplicado>0)) return fail('El pago debe ser mayor a cero.');
+  if(aplicado>n.saldo+0.004) return fail(`El pago (${$$(aplicado)}) es mayor que el saldo de la nota (${$$(n.saldo)}).`);
+  const nuevoSaldo=r2(n.saldo-aplicado), cobrado=r2((n.cobrado||0)+aplicado);
+  const estado = nuevoSaldo<=0.004 ? 'liquidada' : 'abonada';
+  const b=db.batch(), cRef=db.collection(CT.cobros).doc(), u=unidadPorId(n.unidadId), f=hoy();
+  gastos.forEach(g=>{
+    const gRef=db.collection(COL.registros).doc(); g.gastoId=gRef.id;
+    b.set(gRef,{fecha:f, mes:mesDe(f), sucursal:n.sucursal, conceptoId:g.conceptoId, conceptoNombre:g.conceptoNombre, grupo:g.grupo,
+      descripcion:`Descontado de la nota X COBRAR #${n.folio}`, monto:g.monto, formaPago:'Descontado de nota', tieneTicket:true,
+      unidadId:u?u.id:'', chofer:u?u.chofer:'', vehiculo:u?u.vehiculo:'', km:null, reposicionId:'',
+      estado:esDueno()?'aprobado':'pendiente', motivoRechazo:'', ...quien(), creadoEn:TS(), origen:'cobranza', notaId:n.id, cobroId:cRef.id});
+    delete g.grupo;
+  });
+  b.set(cRef,{sucursal:n.sucursal, notaId:n.id, folio:n.folio, fechaNota:n.fecha, fecha:f, mes:mesDe(f), efectivo:ef, tarjeta:tj, transferencia:tr,
+    gastos, gastosTotal:gTot, aplicado, unidadId:n.unidadId||'', unidad:n.unidad||'', verificado:false, sobreId:'', corteId:'', ...quien(), creadoEn:TS()});
+  b.update(db.collection(CT.notas).doc(n.id),{saldo:nuevoSaldo, cobrado, estado, actualizadoEn:TS()});
+  b.commit().catch(e=>toast('No se guardó el pago: '+errorTexto(e),6000));
+  cerrarModal();
+  toast(ef>0 ? `Pago registrado ✓ Pon ${$$(ef)} en el sobre de cobranza${nuevoSaldo>0.004?` · resta ${$$(nuevoSaldo)}`:''}` : `Pago registrado ✓${nuevoSaldo>0.004?` · resta ${$$(nuevoSaldo)}`:''}`, 5000);
+  if((tj>0||tr>0) && C.dias.every(d=>d.id!==`${n.sucursal}_${f}`)) diaCortado(n.sucursal,f).then(cid=>{ if(cid) toast('Ojo: el día de hoy ya tiene corte; este pago con tarjeta/transferencia quedará fuera. Avisa al dueño.',7000); });
+}
+async function borrarCobro(c){
+  if(!c) return;
+  const n=notaPorId(c.notaId);
+  if(!esDueno()){
+    if(c.verificado) return toast('Este pago ya lo verificó el dueño: no se puede borrar.');
+    if(c.corteId) return toast('Este pago ya está en un corte: avisa al dueño.');
+    const g=(c.gastos||[]).map(x=>S.registros.find(r=>r.id===x.gastoId)).find(r=>r && r.estado!=='pendiente');
+    if(g) return toast('Un gasto de este pago ya fue revisado por el dueño: avísale para corregirlo.',5000);
+  }
+  if(!n) return toast('No encontré la nota de este pago.');
+  if(!(await confirmar('Borrar pago',`Se borra el pago de ${$$(c.aplicado)} del ${fechaCorta(c.fecha)} y la nota vuelve a deber esa cantidad.${(c.gastos||[]).length?' También se borran sus gastos descontados.':''}`,'Borrar'))) return;
+  const b=db.batch(), cobrado=r2((n.cobrado||0)-c.aplicado);
+  b.delete(db.collection(CT.cobros).doc(c.id));
+  const upd={saldo:r2(n.saldo+c.aplicado), cobrado:Math.max(0,cobrado), estado: cobrado<=0.004?'pendiente':'abonada', actualizadoEn:TS()};
+  if(esDueno()) upd.abierta=true;
+  b.update(db.collection(CT.notas).doc(n.id), upd);
+  (c.gastos||[]).forEach(g=>g.gastoId && b.delete(db.collection(COL.registros).doc(g.gastoId)));
+  if(esDueno() && (c.verificado || c.corteId)) bitCorte(b, c.corteId||'', c.sucursal, 'Borró pago de X COBRAR', `Nota #${c.folio} · ${$$(c.aplicado)} del ${fechaCorta(c.fecha)}${c.verificado?' (ya verificado)':''}`, [], '');
+  b.commit().catch(e=>toast('No se pudo borrar: '+errorTexto(e),6000));
+  cerrarModal(); toast('Pago borrado');
+}
+
+/* ---------- Pestaña X COBRAR ---------- */
+function pintarXC(){
+  const suc=cSuc(), notas=C.notas.filter(n=>n.sucursal===suc && n.estado!=='cancelada');
+  const pend=notas.filter(n=>n.saldo>0.004), cobradas=notas.filter(n=>n.saldo<=0.004);
+  const sobre=C.cobros.filter(c=>c.sucursal===suc), ef=suma(sobre,'efectivo');
+  const viejas=pend.filter(n=>diasDesde(n.fecha)>DIAS_ALERTA_XC).length;
+  el('ctCuerpo').innerHTML = `
+    <div class="kpis">
+      <div class="kpi ${viejas?'alerta':''}"><div class="et">Saldo X COBRAR</div><div class="v">${$$(suma(pend,'saldo'))}</div><div style="font-size:12px;color:var(--gris)">${pend.length} nota${pend.length===1?'':'s'}${viejas?` · ${viejas} con más de ${DIAS_ALERTA_XC} días`:''}</div></div>
+      <div class="kpi"><div class="et">Sobre de cobranza · debe haber</div><div class="v">${$$(ef)}</div><div style="font-size:12px;color:var(--gris)">${sobre.length} pago${sobre.length===1?'':'s'} sin verificar</div></div>
+    </div>
+    <div class="fila" style="margin-bottom:10px"><input id="xBus" inputmode="numeric" placeholder="Buscar folio"><button class="btn chico sec" id="xBusB" style="flex:none">Buscar</button></div>
+    <button class="btn sec" id="xNueva" style="margin:0 0 12px">+ Nota X COBRAR</button>
+    <div class="titulo">Por cobrar (más antiguas primero)</div>
+    <div id="xPend">${pend.length?pend.map(n=>htmlNota(n,`
+      <div class="fila" style="margin-top:8px"><button class="btn chico verde" data-liq="${esc(n.id)}">Liquidar efectivo</button><button class="btn chico sec" data-pago="${esc(n.id)}">Otro pago</button></div>`)).join(''):'<div class="vacio">Todo cobrado.</div>'}</div>
+    ${cobradas.length?`<div class="titulo" style="margin-top:14px">Cobradas · falta que el dueño las verifique</div><div id="xCob">${cobradas.map(n=>htmlNota(n)).join('')}</div>`:''}`;
+  el('ctCuerpo').querySelectorAll('[data-liq]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); liquidarEfectivo(b.dataset.liq); });
+  el('ctCuerpo').querySelectorAll('[data-pago]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); modalCobro(b.dataset.pago); });
+  conectarNotas(el('ctCuerpo'));
+  el('xNueva').onclick=()=>modalNota(null, hoy());
+  const buscar=async()=>{
+    const fo=el('xBus').value.trim().replace(/^#/,''); if(!fo) return;
+    let n=[...C.notas,...C.notasDia].find(x=>x.sucursal===suc && String(x.folio)===fo);
+    if(!n){ try{ const s=await db.collection(CT.notas).where('sucursal','==',suc).where('folio','==',fo).get();
+      if(!s.empty){ n={id:s.docs[0].id,...s.docs[0].data()}; if(!C.notasDia.find(x=>x.id===n.id)) C.notasDia.push(n); } }catch(e){} }
+    n ? detalleNota(n.id) : toast(`No encontré la nota #${fo} en ${suc}.`);
+  };
+  el('xBusB').onclick=buscar; el('xBus').onkeydown=e=>{ if(e.key==='Enter') buscar(); };
+}
+
+/* ---------- Retiros ---------- */
+function htmlRetiro(r){
+  return `<div class="item" data-ret="${esc(r.id)}" style="cursor:pointer"><div class="cuerpo">
+    <div class="linea1"><span>${esc(r.tipo)}</span><span class="imp">${$$(r.monto)}</span></div>
+    <div class="linea2">${fechaCorta(r.fecha)}${r.nota?' · '+esc(r.nota):''} · registró ${esc(r.creadoPorNombre||'')}</div>
+    <div style="margin-top:6px">${r.confirmado?'<span class="chip aprobado">confirmado</span>':'<span class="chip pendiente">sin confirmar</span>'}${r._subir?'<span class="chip subir">por subir</span>':''}</div></div></div>`;
+}
+function modalRetiro(fecha){
+  abrirModal(`<h2>Retiro de caja</h2>
+    <p class="sub" style="margin:0">${esc(cSuc())} · ${fechaCorta(fecha)}. Todo efectivo que sale de la caja y no es gasto.</p>
+    <label for="rMon">Monto</label><input id="rMon" class="monto" inputmode="decimal" placeholder="$0.00">
+    <label for="rTipo">Tipo</label><select id="rTipo">${TIPOS_RETIRO.map(t=>`<option>${esc(t)}</option>`).join('')}</select>
+    <label for="rNota">Nota (opcional)</label><input id="rNota" placeholder="Ej. recogió Roberto a las 2 pm">
+    ${esDueno()?'':'<p class="sub" style="margin-top:8px">El dueño lo confirma desde su cuenta.</p>'}
+    <div class="error" id="rErr"></div>
+    <div class="fila"><button class="btn sec" id="rNo">Cancelar</button><button class="btn" id="rSi">Guardar</button></div>`);
+  el('rNo').onclick=cerrarModal;
+  el('rSi').onclick=async()=>{
+    const m=parseMonto(el('rMon').value), e=el('rErr'); if(!(m>0)) return e.textContent='Escribe el monto.';
+    const suc=cSuc(); el('rSi').disabled=true;
+    if(await diaCortado(suc,fecha)){ el('rSi').disabled=false; return e.textContent='Ese día ya tiene corte. Registra el retiro en otra fecha o avisa al dueño.'; }
+    db.collection(CT.retiros).add({sucursal:suc, fecha, mes:mesDe(fecha), monto:r2(m), tipo:el('rTipo').value, nota:el('rNota').value.trim(),
+      confirmado:esDueno(), confirmadoPor:esDueno()?miNombre():'', corteId:'', ...quien(), creadoEn:TS()}).catch(err=>toast(errorTexto(err),5000));
+    cerrarModal(); toast('Retiro registrado ✓');
+  };
+}
+function detalleRetiro(id){
+  const r=C.retiros.find(x=>x.id===id); if(!r) return;
+  const puedeBorrar = esDueno() || (!r.confirmado && !r.corteId);
+  abrirModal(`<h2>${esc(r.tipo)} · ${$$(r.monto)}</h2>
+    <div class="det"><div><span>Fecha</span><span>${fechaCorta(r.fecha)}</span></div><div><span>Sucursal</span><span>${esc(r.sucursal)}</span></div>
+    ${r.nota?`<div><span>Nota</span><span>${esc(r.nota)}</span></div>`:''}<div><span>Registró</span><span>${esc(r.creadoPorNombre||'')}</span></div>
+    <div><span>Estado</span><span>${r.confirmado?'Confirmado'+(r.confirmadoPor?' por '+esc(r.confirmadoPor):''):'Sin confirmar'}</span></div></div>
+    ${esDueno()&&!r.confirmado?`<button class="btn verde" id="rConf">Confirmar que lo recibí</button>`:''}
+    ${puedeBorrar?`<button class="btn peligro" id="rBor">Borrar retiro</button>`:''}
+    <button class="btn sec" id="rCer">Cerrar</button>`);
+  el('rCer').onclick=cerrarModal;
+  el('rConf')&&(el('rConf').onclick=()=>{ db.collection(CT.retiros).doc(id).update({confirmado:true, confirmadoPor:miNombre(), confirmadoEn:TS()}).catch(e=>toast(errorTexto(e))); cerrarModal(); toast('Retiro confirmado ✓'); });
+  el('rBor')&&(el('rBor').onclick=async()=>{ if(!(await confirmar('Borrar retiro',`${r.tipo} · ${$$(r.monto)}`,'Borrar'))) return;
+    db.collection(CT.retiros).doc(id).delete().catch(e=>toast(errorTexto(e))); toast('Retiro borrado'); });
+}
+
+/* ---------- Cálculo del corte ---------- */
+async function calcularCorte(suc, desde, hasta, corteId){
+  const fechas=rangoFechas(desde,hasta), meses=[...new Set(fechas.map(mesDe))];
+  const porMes=(col)=>meses.map(m=>db.collection(col).where('sucursal','==',suc).where('mes','==',m).get());
+  const gastosQ=meses.map(m=>esDueno() ? db.collection(COL.registros).where('mes','==',m).get()
+    : db.collection(COL.registros).where('creadoPor','==',S.user.uid).where('mes','==',m).get());
+  const grupos=await Promise.all([CT.dias,CT.notas,CT.cobros,CT.retiros].map(c=>Promise.all(porMes(c))).concat([Promise.all(gastosQ)]));
+  let cache=false;
+  const docs=snaps=>snaps.flatMap(s=>{ if(s.metadata.fromCache) cache=true; return s.docs.map(d=>({id:d.id,...d.data()})); });
+  const enR=x=>x.fecha>=desde && x.fecha<=hasta;
+  const [diasAll,notasAll,cobrosAll,retirosAll,gastosAll]=grupos.map(g=>docs(g).filter(enR));
+  const otroCorte=x=>x.corteId && x.corteId!==corteId;
+  const yaCortados=diasAll.filter(otroCorte);
+  const dias=diasAll.filter(d=>!otroCorte(d));
+  const notas=notasAll.filter(n=>n.estado!=='cancelada' && !otroCorte(n));
+  const cobros=cobrosAll.filter(c=>!otroCorte(c));
+  const retiros=retirosAll.filter(r=>!otroCorte(r));
+  const gastos=gastosAll.filter(g=>g.sucursal===suc && g.formaPago==='Efectivo caja' && g.estado!=='rechazado');
+  const aparts=(S.apartados||[]).filter(a=>a.sucursal===suc && enR(a));
+  const faltan=fechas.filter(f=>!esDomingo(f) && !diasAll.find(d=>d.fecha===f));
+  const t={ ventas:suma(dias,'ventas'), tarjetaTerminal:suma(dias,'tarjeta'), transfTotal:suma(dias,'transferencias'),
+    tarjetaCobros:suma(cobros,'tarjeta'), transfCobros:suma(cobros,'transferencia'), xcobrar:suma(notas,'monto'),
+    gastos:suma(gastos,'monto'), apartado:suma(aparts,'efTotal'), retiros:suma(retiros,'monto'),
+    nDias:dias.length, nNotas:notas.length, nGastos:gastos.length, nRetiros:retiros.length, cobrosEfectivo:suma(cobros,'efectivo') };
+  const esperado=esperadoDe(t);
+  return {suc, desde, hasta, fechas, dias, notas, cobros, retiros, gastos, aparts, t, esperado, faltan, yaCortados, cache,
+    sinConfirmar:retiros.filter(r=>!r.confirmado)};
+}
+function esperadoDe(t){
+  return r2(t.ventas - (t.tarjetaTerminal-t.tarjetaCobros) - (t.transfTotal-t.transfCobros) - t.xcobrar - t.gastos - t.apartado - t.retiros);
+}
+function htmlTablaCorte(t, esperado, contado, aclaraciones){
+  const fila=(k,v,sub,neg=true)=>`<tr><td>${k}${sub?`<br><span style="font-size:12px;color:var(--gris)">${sub}</span>`:''}</td><td class="n">${neg&&v?'− ':''}${$$(v)}</td></tr>`;
+  const tjV=r2(t.tarjetaTerminal-t.tarjetaCobros), trV=r2(t.transfTotal-t.transfCobros);
+  let h=`<table class="tabla">
+    ${fila(`Ventas SICAR (${t.nDias} día${t.nDias===1?'':'s'})`,t.ventas,'',false)}
+    ${fila('Tarjeta de ventas',tjV,t.tarjetaCobros?`terminal ${$$(t.tarjetaTerminal)} − cobros X COBRAR ${$$(t.tarjetaCobros)}`:'')}
+    ${fila('Transferencias de ventas',trV,t.transfCobros?`total ${$$(t.transfTotal)} − cobros X COBRAR ${$$(t.transfCobros)}`:'')}
+    ${fila(`X COBRAR generadas (${t.nNotas} nota${t.nNotas===1?'':'s'})`,t.xcobrar)}
+    ${fila(`Gastos de caja (${t.nGastos})`,t.gastos,'pagados con "Efectivo caja"')}
+    ${t.apartado?fila('Apartado de créditos',t.apartado,'pasa al sobre de créditos'):''}
+    ${t.retiros?fila(`Retiros (${t.nRetiros})`,t.retiros):''}
+    <tr class="total"><td>Efectivo esperado</td><td class="n">${$$(esperado)}</td></tr>`;
+  if(contado!=null){
+    const dif=r2(contado-esperado), acl=suma(aclaraciones||[],'monto');
+    h+=`<tr><td>Efectivo contado</td><td class="n">${$$(contado)}</td></tr><tr class="total"><td>Diferencia</td><td class="n">${difHtml(dif)}</td></tr>`;
+    if(acl>0) h+=`<tr><td>Aclarado</td><td class="n">${$$(acl)}</td></tr><tr class="total"><td>Sin aclarar</td><td class="n">${Math.abs(dif)-acl<0.01?'<b style="color:var(--verde)">$0.00</b>':$$(Math.abs(dif)-acl)}</td></tr>`;
+  }
+  h+='</table>';
+  if(tjV<-0.004 || trV<-0.004) h+=`<div class="aviso" style="margin:8px 0 0">Los cobros de X COBRAR con tarjeta o transferencia son mayores que el total capturado. Revisa los días.</div>`;
+  if(t.cobrosEfectivo) h+=`<p class="sub" style="margin:8px 2px 0">Cobros de X COBRAR en efectivo en estos días: ${$$(t.cobrosEfectivo)}. No entran a la caja: van al sobre de cobranza.</p>`;
+  return h;
+}
+function vincular(b, corteId, nc){
+  [[CT.dias,nc.dias],[CT.notas,nc.notas],[CT.cobros,nc.cobros],[CT.retiros,nc.retiros]].forEach(([col,lista])=>
+    lista.filter(x=>x.corteId!==corteId).forEach(x=>b.update(db.collection(col).doc(x.id),{corteId})));
+}
+function cambiosTotales(antT, antEsp, nc){
+  const out=Object.keys(ETQ_T).filter(k=>Math.abs((antT[k]||0)-(nc.t[k]||0))>=0.005).map(k=>({campo:ETQ_T[k], antes:$$(antT[k]||0), despues:$$(nc.t[k]||0)}));
+  if(Math.abs((antEsp||0)-nc.esperado)>=0.005) out.push({campo:'Efectivo esperado', antes:$$(antEsp), despues:$$(nc.esperado)});
+  return out;
+}
+function problemasCorte(nc){
+  if(nc.cache) return 'Sin conexión: necesitas internet para calcular el corte con todos los datos.';
+  if(nc.yaCortados.length) return `Estos días ya están en otro corte: ${nc.yaCortados.map(d=>fCorta(d.fecha)).join(', ')}.`;
+  if(nc.faltan.length) return `Falta capturar: ${nc.faltan.map(fCorta).join(', ')}. Si no hubo venta, captura el día con $0.`;
+  if(!nc.dias.length) return 'No hay días capturados en ese rango.';
+  return '';
+}
+
+/* ---------- Pestaña CORTES ---------- */
+function pintarListaCortes(){
+  const suc=cSuc(), sinCorte=C.dias.filter(d=>d.sucursal===suc), cortes=C.cortes.filter(c=>c.sucursal===suc);
+  const rev=cortes.filter(c=>c.estado==='revision');
+  el('ctCuerpo').innerHTML = `
+    <div class="tarjeta">
+      <div class="linea1" style="display:flex;justify-content:space-between;font-weight:700"><span>Días sin corte</span><span>${sinCorte.length}</span></div>
+      <div class="sub" style="margin:4px 0 0">${sinCorte.length?`Del ${fechaCorta(sinCorte[0].fecha)} al ${fechaCorta(sinCorte[sinCorte.length-1].fecha)} · ventas ${$$(suma(sinCorte,'ventas'))}`:'Todo cortado.'}</div>
+      <button class="btn" id="kNuevo" ${sinCorte.length?'':'disabled'}>Hacer corte</button>
+    </div>
+    ${rev.length&&esDueno()?`<div class="aviso">${rev.length} corte${rev.length===1?'':'s'} esperando tu revisión.</div>`:''}
+    <div class="titulo">Cortes</div>
+    <div id="kLista">${cortes.length?cortes.slice(0,40).map(c=>`<div class="item" data-corte="${esc(c.id)}" style="cursor:pointer"><div class="cuerpo">
+      <div class="linea1"><span>${fCorta(c.desde)}${c.desde!==c.hasta?' – '+fCorta(c.hasta):''}</span><span class="imp">${$$(c.esperado)}</span></div>
+      <div class="linea2">Contado ${$$(c.contado)} · ${difHtml(c.diferencia)}${(c.aclaraciones||[]).length?' · con aclaración':''}</div>
+      <div style="margin-top:6px">${c.estado==='cerrado'?'<span class="chip aprobado">cerrado</span>':'<span class="chip pendiente">en revisión</span>'}${c.editado?'<span class="chip gris">editado</span>':''}</div>
+    </div></div>`).join(''):'<div class="vacio">Todavía no hay cortes.</div>'}</div>`;
+  el('kNuevo').onclick=modalNuevoCorte;
+  el('kLista').querySelectorAll('[data-corte]').forEach(n=>n.onclick=()=>detalleCorte(n.dataset.corte));
+}
+function modalNuevoCorte(){
+  const suc=cSuc(), sinCorte=C.dias.filter(d=>d.sucursal===suc);
+  const st={desde:sinCorte[0]?.fecha||hoy(), hasta:sinCorte[sinCorte.length-1]?.fecha||hoy(), nc:null, n:0};
+  abrirModal(`<h2>Corte de caja · ${esc(suc)}</h2>
+    <div class="fila"><div><label for="kD">Desde</label><input id="kD" type="date" value="${st.desde}" max="${hoy()}"></div>
+      <div><label for="kH">Hasta</label><input id="kH" type="date" value="${st.hasta}" max="${hoy()}"></div></div>
+    <div id="kRes" style="margin-top:12px"><div class="vacio">Calculando…</div></div>
+    <div id="kCont" class="oculto">
+      <label for="kC">Efectivo contado en caja (sin caja chica ni sobres)</label><input id="kC" class="monto" inputmode="decimal" placeholder="$0.00">
+      <div id="kDif" style="margin-top:8px;font-size:16px"></div>
+      <label for="kCom">Comentario <span id="kComOb"></span></label><textarea id="kCom" rows="2" placeholder="Ej. faltan $40, no sabemos de qué"></textarea>
+    </div>
+    <div class="error" id="kErr"></div>
+    <div class="fila"><button class="btn sec" id="kNo">Cancelar</button><button class="btn" id="kSi" disabled>${esDueno()?'Cerrar corte':'Enviar a revisión'}</button></div>`);
+  S.bloqueaModal=true;
+  const calc=async()=>{
+    const n=++st.n; st.nc=null; el('kSi').disabled=true; el('kCont').classList.add('oculto'); el('kRes').innerHTML='<div class="vacio">Calculando…</div>';
+    if(!st.desde||!st.hasta||st.desde>st.hasta){ el('kRes').innerHTML='<div class="error">Revisa las fechas.</div>'; return; }
+    try{
+      const nc=await calcularCorte(suc, st.desde, st.hasta, null); if(n!==st.n || !el('kRes')) return;
+      st.nc=nc; const prob=problemasCorte(nc);
+      el('kRes').innerHTML = (prob?`<div class="aviso" style="background:var(--rojo-claro);color:var(--rojo)">${esc(prob)}</div>`:'')
+        + htmlTablaCorte(nc.t, nc.esperado)
+        + (nc.sinConfirmar.length?`<div class="aviso" style="margin:8px 0 0">${nc.sinConfirmar.length} retiro${nc.sinConfirmar.length===1?'':'s'} sin confirmar por el dueño${esDueno()?': al cerrar quedan confirmados.':'.'}</div>`:'');
+      if(!prob){ el('kCont').classList.remove('oculto'); el('kSi').disabled=false; pintarDifNuevo(); }
+    }catch(err){ if(el('kRes')) el('kRes').innerHTML=`<div class="error">${esc(errorTexto(err))}</div>`; }
+  };
+  const pintarDifNuevo=()=>{
+    if(!st.nc || !el('kDif')) return;
+    const v=parseMonto(el('kC').value);
+    if(!(v>=0)){ el('kDif').innerHTML=''; el('kComOb').textContent=''; return; }
+    const d=r2(v-st.nc.esperado);
+    el('kDif').innerHTML=`Diferencia: ${difHtml(d)}`;
+    el('kComOb').textContent = Math.abs(d)>=1 ? '(obligatorio: hay diferencia)' : '(opcional)';
+  };
+  el('kD').onchange=e=>{ st.desde=e.target.value; calc(); };
+  el('kH').onchange=e=>{ st.hasta=e.target.value; calc(); };
+  el('kC').oninput=pintarDifNuevo;
+  el('kNo').onclick=()=>{ S.bloqueaModal=false; cerrarModal(); };
+  el('kSi').onclick=async()=>{
+    const e=el('kErr'); e.textContent=''; const nc=st.nc; if(!nc) return;
+    const v=parseMonto(el('kC').value), com=el('kCom').value.trim();
+    if(!(v>=0)) return e.textContent='Escribe el efectivo que contaste.';
+    const dif=r2(v-nc.esperado);
+    if(Math.abs(dif)>=1 && com.length<5) return e.textContent='Hay diferencia: explica en el comentario qué pasó (aunque sea "no sabemos").';
+    if(!(await confirmarEnModal(`${esDueno()?'Cerrar':'Enviar'} corte del ${fCorta(nc.desde)} al ${fCorta(nc.hasta)}: esperado ${$$(nc.esperado)}, contado ${$$(v)} (${Math.abs(dif)<0.01?'cuadra':(dif<0?'faltan ':'sobran ')+$$(Math.abs(dif))}). Después ya no se pueden cambiar esos días${esDueno()?'':' sin el dueño'}.`))) return;
+    const ref=db.collection(CT.cortes).doc(), b=db.batch(), cerrar=esDueno();
+    b.set(ref,{sucursal:suc, desde:nc.desde, hasta:nc.hasta, mes:mesDe(nc.hasta), t:nc.t, esperado:nc.esperado, contado:r2(v), diferencia:dif,
+      comentario:com, aclaraciones:[], estado:cerrar?'cerrado':'revision', editado:false, ...quien(), creadoEn:TS(),
+      ...(cerrar?{cerradoPor:miNombre(), cerradoEn:TS()}:{})});
+    vincular(b, ref.id, nc);
+    if(cerrar) nc.sinConfirmar.forEach(r=>b.update(db.collection(CT.retiros).doc(r.id),{confirmado:true, confirmadoPor:miNombre(), confirmadoEn:TS()}));
+    bitCorte(b, ref.id, suc, cerrar?'Hizo y cerró el corte':'Envió corte a revisión', `Esperado ${$$(nc.esperado)} · contado ${$$(v)} · diferencia ${$$(dif)}`, [], com);
+    b.commit().catch(err=>toast('No se guardó el corte: '+errorTexto(err),7000));
+    S.bloqueaModal=false; cerrarModal(); toast(cerrar?'Corte cerrado ✓':'Corte enviado al dueño ✓',4000);
+  };
+  calc();
+}
+/* confirmación que no cierra el modal de fondo si se cancela */
+function confirmarEnModal(texto){
+  return new Promise(res=>{
+    const previo=el('modal').innerHTML, cont=document.createElement('div');
+    cont.className='tarjeta'; cont.style.cssText='margin-top:12px;border-color:var(--azul)';
+    cont.innerHTML=`<p style="margin:0 0 6px">${esc(texto)}</p><div class="fila"><button class="btn sec" id="cmNo">Revisar</button><button class="btn verde" id="cmSi">Confirmar</button></div>`;
+    el('kErr').after(cont); cont.scrollIntoView({behavior:'smooth',block:'center'});
+    el('cmNo').onclick=()=>{ cont.remove(); res(false); };
+    el('cmSi').onclick=()=>{ cont.remove(); res(true); };
+  });
+}
+async function detalleCorte(id){
+  const c=C.cortes.find(x=>x.id===id); if(!c) return;
+  abrirModal(`<h2>Corte ${esc(c.sucursal)} · ${fCorta(c.desde)}${c.desde!==c.hasta?' – '+fCorta(c.hasta):''}</h2>
+    <div style="margin-bottom:8px">${c.estado==='cerrado'?'<span class="chip aprobado">cerrado</span>':'<span class="chip pendiente">en revisión</span>'}${c.editado?'<span class="chip gris">editado por el dueño</span>':''}</div>
+    ${htmlTablaCorte(c.t||{}, c.esperado, c.contado, c.aclaraciones)}
+    ${c.comentario?`<div class="tarjeta" style="margin:10px 0 0;background:var(--fondo)"><b>Comentario:</b> ${esc(c.comentario)}</div>`:''}
+    ${(c.aclaraciones||[]).map(a=>`<div class="tarjeta" style="margin:8px 0 0;background:var(--verde-claro);border-color:transparent"><b>Aclarado ${$$(a.monto)}:</b> ${esc(a.texto)}<div class="sub" style="margin:2px 0 0">${esc(a.por||'')} · ${esc(a.fecha?fechaCorta(a.fecha):'')}</div></div>`).join('')}
+    <p class="sub" style="margin:10px 2px 0">Hizo el corte: ${esc(c.creadoPorNombre||'')}${c.cerradoPor?` · cerró: ${esc(c.cerradoPor)}`:''}</p>
+    ${esDueno()&&c.estado==='revision'?`<button class="btn verde" id="kCerrar">Revisar y cerrar</button><button class="btn peligro" id="kDev">Devolver al encargado</button>`:''}
+    ${esDueno()&&c.estado==='cerrado'?`<div class="fila"><button class="btn sec" id="kEdit">Editar o recalcular</button><button class="btn sec" id="kAcl">Aclarar diferencia</button></div>`:''}
+    ${esDueno()?`<button class="btn sec" id="kDias">Días del corte</button>`:''}
+    <div class="titulo" style="margin-top:16px">Registro de cambios</div><div id="kBit"><div class="vacio" style="padding:10px">Cargando…</div></div>
+    <button class="btn sec" id="kCer">Cerrar</button>`);
+  el('kCer').onclick=cerrarModal;
+  el('kCerrar')&&(el('kCerrar').onclick=()=>cerrarCorteDueno(c));
+  el('kDev')&&(el('kDev').onclick=()=>devolverCorte(c));
+  el('kEdit')&&(el('kEdit').onclick=()=>editarCorte(c));
+  el('kAcl')&&(el('kAcl').onclick=()=>aclararCorte(c));
+  el('kDias')&&(el('kDias').onclick=()=>diasCorte(c));
+  let q=db.collection(CT.bit).where('corteId','==',id); if(!esDueno()) q=q.where('sucursal','==',c.sucursal);
+  try{
+    const s=await q.get(); if(!el('kBit')) return;
+    const bit=s.docs.map(d=>d.data()).sort((a,b)=>(b.creadoEn?.seconds||9e9)-(a.creadoEn?.seconds||9e9));
+    el('kBit').innerHTML = bit.length ? bit.map(x=>`<div class="item"><div class="cuerpo">
+      <div class="linea1"><span>${esc(x.accion)}</span><span style="font-weight:400;font-size:12px;color:var(--gris)">${fmtTS(x.creadoEn)}</span></div>
+      <div class="linea2">${esc(x.nombre||'')}${x.detalle?' · '+esc(x.detalle):''}</div>
+      ${(x.cambios||[]).length?`<div class="linea3">${x.cambios.map(k=>`${esc(k.campo)}: ${esc(k.antes)} → <b>${esc(k.despues)}</b>`).join('<br>')}</div>`:''}
+      ${x.motivo?`<div class="linea3"><b>Motivo:</b> ${esc(x.motivo)}</div>`:''}</div></div>`).join('') : '<div class="vacio" style="padding:10px">Sin registros.</div>';
+  }catch(err){ if(el('kBit')) el('kBit').innerHTML=`<div class="error">${esc(errorTexto(err))}</div>`; }
+}
+async function cerrarCorteDueno(c){
+  abrirModal(`<h2>Cerrar corte</h2><div id="ccRes"><div class="vacio">Recalculando con los datos actuales…</div></div>`);
+  let nc; try{ nc=await calcularCorte(c.sucursal, c.desde, c.hasta, c.id); }catch(e){ el('ccRes').innerHTML=`<div class="error">${esc(errorTexto(e))}</div>`; return; }
+  const prob=problemasCorte(nc), cambios=cambiosTotales(c.t||{}, c.esperado, nc), dif=r2(c.contado-nc.esperado);
+  el('modal').innerHTML=`<h2>Cerrar corte · ${fCorta(c.desde)}${c.desde!==c.hasta?' – '+fCorta(c.hasta):''}</h2>
+    ${prob?`<div class="aviso" style="background:var(--rojo-claro);color:var(--rojo)">${esc(prob)}</div>`:''}
+    ${cambios.length?`<div class="aviso">Desde que se envió cambiaron datos (queda registrado):<br>${cambios.map(k=>`${esc(k.campo)}: ${k.antes} → <b>${k.despues}</b>`).join('<br>')}</div>`:''}
+    ${htmlTablaCorte(nc.t, nc.esperado, c.contado, c.aclaraciones)}
+    ${c.comentario?`<p class="sub"><b>Comentario del encargado:</b> ${esc(c.comentario)}</p>`:''}
+    ${nc.sinConfirmar.length?`<div class="aviso" style="margin-top:8px">Al cerrar confirmas ${nc.sinConfirmar.length} retiro${nc.sinConfirmar.length===1?'':'s'}: ${nc.sinConfirmar.map(r=>`${esc(r.tipo)} ${$$(r.monto)} (${fCorta(r.fecha)})`).join(', ')}.</div>`:''}
+    <div class="fila"><button class="btn sec" id="ccNo">Volver</button><button class="btn verde" id="ccSi" ${prob?'disabled':''}>Cerrar corte</button></div>`;
+  el('ccNo').onclick=()=>detalleCorte(c.id);
+  el('ccSi').onclick=()=>{
+    const b=db.batch();
+    b.update(db.collection(CT.cortes).doc(c.id),{t:nc.t, esperado:nc.esperado, diferencia:dif, estado:'cerrado', cerradoPor:miNombre(), cerradoEn:TS()});
+    vincular(b, c.id, nc);
+    nc.sinConfirmar.forEach(r=>b.update(db.collection(CT.retiros).doc(r.id),{confirmado:true, confirmadoPor:miNombre(), confirmadoEn:TS()}));
+    bitCorte(b, c.id, c.sucursal, 'Cerró el corte', cambios.length?'Recalculado al cerrar':'', cambios, '');
+    b.commit().catch(e=>toast('No se cerró: '+errorTexto(e),6000));
+    cerrarModal(); toast('Corte cerrado ✓');
+  };
+}
+async function idsVinculados(corteId){
+  const cols=[CT.dias,CT.notas,CT.cobros,CT.retiros];
+  const snaps=await Promise.all(cols.map(col=>db.collection(col).where('corteId','==',corteId).get()));
+  return cols.map((col,i)=>[col, snaps[i].docs.map(d=>d.id)]);
+}
+function devolverCorte(c){
+  abrirModal(`<h2>Devolver corte</h2><p class="sub">El corte se borra y los días quedan libres para que el encargado corrija y lo vuelva a enviar. Queda registrado.</p>
+    <label for="dvM">Motivo (lo verá el encargado)</label><input id="dvM" placeholder="Ej. falta capturar la tarjeta del jueves">
+    <div class="error" id="dvE"></div>
+    <div class="fila"><button class="btn sec" id="dvNo">Volver</button><button class="btn peligro" id="dvSi">Devolver</button></div>`);
+  el('dvNo').onclick=()=>detalleCorte(c.id);
+  el('dvSi').onclick=async()=>{
+    const m=el('dvM').value.trim(); if(m.length<4) return el('dvE').textContent='Escribe el motivo.';
+    el('dvSi').disabled=true;
+    try{
+      const v=await idsVinculados(c.id), b=db.batch();
+      v.forEach(([col,ids])=>ids.forEach(id=>b.update(db.collection(col).doc(id),{corteId:''})));
+      b.delete(db.collection(CT.cortes).doc(c.id));
+      bitCorte(b, c.id, c.sucursal, 'Devolvió el corte al encargado', `${fCorta(c.desde)} – ${fCorta(c.hasta)} · esperado ${$$(c.esperado)} · contado ${$$(c.contado)}`, [], m);
+      await b.commit(); cerrarModal(); toast('Corte devuelto');
+    }catch(e){ el('dvSi').disabled=false; el('dvE').textContent=errorTexto(e); }
+  };
+}
+function editarCorte(c){
+  abrirModal(`<h2>Editar corte cerrado</h2>
+    <p class="sub" style="margin:0">Todo cambio queda en el registro con el valor anterior y el motivo.</p>
+    <label for="eC">Efectivo contado</label><input id="eC" class="monto" inputmode="decimal" value="${c.contado}">
+    <label class="check"><input type="checkbox" id="eR" checked> Recalcular con los datos actuales (días, notas, gastos, retiros)</label>
+    <label for="eCom">Comentario</label><textarea id="eCom" rows="2">${esc(c.comentario||'')}</textarea>
+    <label for="eM">Motivo del cambio</label><input id="eM" placeholder="Ej. el encargado encontró $40 en el cajón de notas">
+    <div id="ePrev"></div><div class="error" id="eE"></div>
+    <div class="fila"><button class="btn sec" id="eNo">Volver</button><button class="btn" id="eSi">Guardar cambios</button></div>`);
+  el('eNo').onclick=()=>detalleCorte(c.id);
+  el('eSi').onclick=async()=>{
+    const e=el('eE'); e.textContent='';
+    const contado=parseMonto(el('eC').value), com=el('eCom').value.trim(), mot=el('eM').value.trim();
+    if(!(contado>=0)) return e.textContent='Revisa el efectivo contado.';
+    if(mot.length<4) return e.textContent='Escribe el motivo del cambio.';
+    el('eSi').disabled=true;
+    let nc=null;
+    if(el('eR').checked){
+      try{ nc=await calcularCorte(c.sucursal, c.desde, c.hasta, c.id); }catch(err){ el('eSi').disabled=false; return e.textContent=errorTexto(err); }
+      const prob=problemasCorte(nc); if(prob){ el('eSi').disabled=false; return e.textContent=prob; }
+    }
+    const t=nc?nc.t:(c.t||{}), esperado=nc?nc.esperado:c.esperado, dif=r2(contado-esperado);
+    const cambios = nc ? cambiosTotales(c.t||{}, c.esperado, nc) : [];
+    if(Math.abs(contado-c.contado)>=0.005) cambios.push({campo:'Efectivo contado', antes:$$(c.contado), despues:$$(contado)});
+    if(Math.abs(dif-c.diferencia)>=0.005) cambios.push({campo:'Diferencia', antes:$$(c.diferencia), despues:$$(dif)});
+    if(com!==(c.comentario||'')) cambios.push({campo:'Comentario', antes:c.comentario||'', despues:com});
+    if(!cambios.length){ el('eSi').disabled=false; return e.textContent='No hay cambios que guardar.'; }
+    const b=db.batch();
+    b.update(db.collection(CT.cortes).doc(c.id),{t, esperado, contado:r2(contado), diferencia:dif, comentario:com, editado:true, editadoPor:miNombre(), editadoEn:TS()});
+    if(nc) vincular(b, c.id, nc);
+    bitCorte(b, c.id, c.sucursal, 'Editó el corte', '', cambios, mot);
+    b.commit().catch(err=>toast('No se guardó: '+errorTexto(err),6000));
+    cerrarModal(); toast('Corte actualizado ✓');
+  };
+}
+function aclararCorte(c){
+  const pend=r2(Math.abs(c.diferencia)-suma(c.aclaraciones||[],'monto'));
+  abrirModal(`<h2>Aclarar diferencia</h2>
+    <p class="sub" style="margin:0">Diferencia ${difHtml(c.diferencia)} · sin aclarar ${$$(Math.max(0,pend))}. La diferencia original no se borra.</p>
+    <label for="aM">Monto que se aclara</label><input id="aM" class="monto" inputmode="decimal" value="${pend>0?pend:''}">
+    <label for="aT">Qué pasó</label><textarea id="aT" rows="2" placeholder="Ej. se pagó un flete de $40 y no se capturó; ya está en Gastos"></textarea>
+    <div class="error" id="aE"></div>
+    <div class="fila"><button class="btn sec" id="aNo">Volver</button><button class="btn verde" id="aSi">Guardar aclaración</button></div>`);
+  el('aNo').onclick=()=>detalleCorte(c.id);
+  el('aSi').onclick=()=>{
+    const m=parseMonto(el('aM').value), t=el('aT').value.trim(), e=el('aE');
+    if(!(m>0)) return e.textContent='Escribe el monto.';
+    if(t.length<5) return e.textContent='Explica qué pasó.';
+    const acl=[...(c.aclaraciones||[]), {monto:r2(m), texto:t, por:miNombre(), fecha:hoy()}];
+    const b=db.batch();
+    b.update(db.collection(CT.cortes).doc(c.id),{aclaraciones:acl, editado:true, editadoPor:miNombre(), editadoEn:TS()});
+    bitCorte(b, c.id, c.sucursal, 'Aclaró diferencia', `${$$(m)} de ${$$(Math.abs(c.diferencia))}`, [], t);
+    b.commit().catch(err=>toast(errorTexto(err),6000));
+    cerrarModal(); toast('Aclaración guardada ✓');
+  };
+}
+async function diasCorte(c){
+  abrirModal(`<h2>Días del corte</h2><div id="dcL"><div class="vacio">Cargando…</div></div><button class="btn sec" id="dcNo">Volver</button>`);
+  el('dcNo').onclick=()=>detalleCorte(c.id);
+  try{
+    const s=await db.collection(CT.dias).where('corteId','==',c.id).get();
+    const dias=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>a.fecha.localeCompare(b.fecha));
+    el('dcL').innerHTML=dias.map(d=>`<div class="item" data-d="${esc(d.id)}" style="cursor:pointer"><div class="cuerpo">
+      <div class="linea1"><span>${fechaCorta(d.fecha)}</span><span class="imp">${$$(d.ventas)}</span></div>
+      <div class="linea2">Tarjeta ${$$(d.tarjeta)} · transferencias ${$$(d.transferencias)}</div></div></div>`).join('')+'<p class="sub">Toca un día para corregirlo. El corte se recalcula y todo queda registrado.</p>';
+    el('dcL').querySelectorAll('[data-d]').forEach(n=>n.onclick=()=>editarDiaCorte(dias.find(d=>d.id===n.dataset.d), c));
+  }catch(e){ el('dcL').innerHTML=`<div class="error">${esc(errorTexto(e))}</div>`; }
+}
+function editarDiaCorte(d, c){
+  abrirModal(`<h2>Corregir ${fechaCorta(d.fecha)}</h2><p class="sub" style="margin:0">${esc(d.sucursal)} · corte ${c.estado==='cerrado'?'cerrado':'en revisión'}</p>
+    <label for="xV">Ventas SICAR</label><input id="xV" class="monto" inputmode="decimal" value="${d.ventas}">
+    <div class="fila"><div><label for="xT">Tarjeta</label><input id="xT" inputmode="decimal" value="${d.tarjeta||0}"></div>
+    <div><label for="xR">Transferencias</label><input id="xR" inputmode="decimal" value="${d.transferencias||0}"></div></div>
+    <label for="xM">Motivo</label><input id="xM" placeholder="Ej. la tarjeta del lote venía mal capturada">
+    <div class="error" id="xE"></div>
+    <div class="fila"><button class="btn sec" id="xNo">Volver</button><button class="btn" id="xSi">Guardar y recalcular</button></div>`);
+  el('xNo').onclick=()=>diasCorte(c);
+  el('xSi').onclick=async()=>{
+    const e=el('xE'), v=parseMonto(el('xV').value), tj=montoOpc(el('xT').value), tr=montoOpc(el('xR').value), m=el('xM').value.trim();
+    if(!(v>=0&&tj>=0&&tr>=0)) return e.textContent='Revisa los montos.';
+    if(m.length<4) return e.textContent='Escribe el motivo.';
+    const cambios=[['ventas','Ventas',v],['tarjeta','Tarjeta',tj],['transferencias','Transferencias',tr]]
+      .filter(([k,,n])=>Math.abs((d[k]||0)-n)>=0.005).map(([k,t,n])=>({campo:`${t} ${fCorta(d.fecha)}`, antes:$$(d[k]||0), despues:$$(n)}));
+    if(!cambios.length) return e.textContent='No hay cambios.';
+    el('xSi').disabled=true;
+    try{
+      const b1=db.batch();
+      b1.update(db.collection(CT.dias).doc(d.id),{ventas:r2(v), tarjeta:r2(tj), transferencias:r2(tr), editadoPor:miNombre(), actualizadoEn:TS()});
+      bitCorte(b1, c.id, c.sucursal, 'Corrigió un día del corte', fechaCorta(d.fecha), cambios, m);
+      await b1.commit();
+      const nc=await calcularCorte(c.sucursal, c.desde, c.hasta, c.id), cam2=cambiosTotales(c.t||{}, c.esperado, nc), dif=r2(c.contado-nc.esperado);
+      if(Math.abs(dif-c.diferencia)>=0.005) cam2.push({campo:'Diferencia', antes:$$(c.diferencia), despues:$$(dif)});
+      const b2=db.batch();
+      b2.update(db.collection(CT.cortes).doc(c.id),{t:nc.t, esperado:nc.esperado, diferencia:dif, editado:true, editadoPor:miNombre(), editadoEn:TS()});
+      bitCorte(b2, c.id, c.sucursal, 'Recalculó el corte', `Tras corregir ${fechaCorta(d.fecha)}`, cam2, m);
+      await b2.commit();
+      cerrarModal(); toast(`Día corregido ✓ Nuevo esperado ${$$(nc.esperado)}`,4500);
+    }catch(err){ el('xSi').disabled=false; e.textContent=errorTexto(err); }
+  };
+}
+
+/* ---------- Pestaña SOBRE (dueño) ---------- */
+function pintarSobre(){
+  const suc=cSuc(), cobros=C.cobros.filter(c=>c.sucursal===suc), ef=suma(cobros,'efectivo'), hist=C.sobres.filter(s=>s.sucursal===suc).slice(0,10);
+  el('ctCuerpo').innerHTML = `
+    <div class="kpis"><div class="kpi" style="grid-column:1/-1"><div class="et">Sobre de cobranza · ${esc(suc)} · debe haber</div><div class="v">${$$(ef)}</div>
+      <div style="font-size:12px;color:var(--gris)">${cobros.length} pago${cobros.length===1?'':'s'} de X COBRAR sin verificar</div></div></div>
+    ${cobros.length?`<button class="btn verde" id="sVer" style="margin:0 0 12px">Verificar notas y recibir</button>`:''}
+    <div id="sLista">${cobros.length?cobros.map(htmlCobroSobre).join(''):'<div class="vacio">No hay pagos por verificar.</div>'}</div>
+    <div class="titulo" style="margin-top:16px">Recepciones anteriores</div>
+    ${hist.length?hist.map(s=>`<div class="item"><div class="cuerpo"><div class="linea1"><span>${fechaCorta(s.fecha)} · ${(s.cobroIds||[]).length} pago${(s.cobroIds||[]).length===1?'':'s'}</span><span class="imp">${$$(s.contado)}</span></div>
+      <div class="linea2">Esperado ${$$(s.esperado)} · ${difHtml(s.diferencia)}${s.nota?' · '+esc(s.nota):''}</div></div></div>`).join(''):'<div class="vacio">Sin recepciones.</div>'}`;
+  el('sVer')&&(el('sVer').onclick=()=>modalVerificar(suc));
+}
+function htmlCobroSobre(c, chk){
+  const n=notaPorId(c.notaId);
+  return `<div class="item">${chk?`<input type="checkbox" data-sel="${esc(c.id)}" checked style="width:22px;height:22px;flex:none;margin-top:2px">`:''}<div class="cuerpo">
+    <div class="linea1"><span>Nota #${esc(c.folio)}</span><span class="imp">${$$(c.efectivo)}</span></div>
+    <div class="linea2">Nota del ${fechaCorta(c.fechaNota)}${n?` por ${$$(n.monto)}`:''} · pagó el ${fechaCorta(c.fecha)}${c.unidad?' · '+esc(c.unidad):''}</div>
+    <div class="linea3">${htmlDesglosePago(c)}${n&&n.saldo>0.004?` · <b>resta ${$$(n.saldo)}</b>`:''}</div></div></div>`;
+}
+function modalVerificar(suc){
+  const cobros=C.cobros.filter(c=>c.sucursal===suc);
+  abrirModal(`<h2>Verificar sobre · ${esc(suc)}</h2>
+    <p class="sub" style="margin:0">Palomea solo las notas que tienes en la mano y cuyo dinero vas a contar.</p>
+    <div id="vL" style="margin-top:10px">${cobros.map(c=>htmlCobroSobre(c,true)).join('')}</div>
+    <div class="tarjeta" style="background:var(--fondo)"><div style="display:flex;justify-content:space-between"><span>Debe haber</span><b id="vEsp"></b></div></div>
+    <label for="vC">Efectivo contado</label><input id="vC" class="monto" inputmode="decimal" placeholder="$0.00">
+    <div id="vDif" style="margin-top:6px"></div>
+    <label for="vN">Nota (obligatoria si no cuadra)</label><input id="vN">
+    <div class="error" id="vE"></div>
+    <div class="fila"><button class="btn sec" id="vNo">Cancelar</button><button class="btn verde" id="vSi">Recibir y verificar</button></div>`);
+  const sel=()=>[...el('vL').querySelectorAll('[data-sel]')].filter(x=>x.checked).map(x=>x.dataset.sel);
+  const esp=()=>suma(cobros.filter(c=>sel().includes(c.id)),'efectivo');
+  const pintar=()=>{ el('vEsp').textContent=$$(esp()); const v=parseMonto(el('vC').value); el('vDif').innerHTML = v>=0 ? 'Diferencia: '+difHtml(r2(v-esp())) : ''; };
+  el('vL').querySelectorAll('[data-sel]').forEach(x=>x.onchange=pintar);
+  el('vC').oninput=pintar; pintar();
+  el('vNo').onclick=cerrarModal;
+  el('vSi').onclick=()=>{
+    const ids=sel(), e=el('vE'), v=parseMonto(el('vC').value), nota=el('vN').value.trim();
+    if(!ids.length) return e.textContent='Palomea al menos una nota.';
+    if(!(v>=0)) return e.textContent='Escribe el efectivo que contaste (0 si todo fue tarjeta/transferencia).';
+    const esperado=esp(), dif=r2(v-esperado);
+    if(Math.abs(dif)>=0.01 && nota.length<4) return e.textContent='No cuadra: escribe una nota de qué pasó.';
+    const b=db.batch(), ref=db.collection(CT.sobre).doc();
+    b.set(ref,{sucursal:suc, fecha:hoy(), mes:mesDe(hoy()), cobroIds:ids, esperado, contado:r2(v), diferencia:dif, nota, ...quien(), creadoEn:TS()});
+    ids.forEach(id=>b.update(db.collection(CT.cobros).doc(id),{verificado:true, sobreId:ref.id, verificadoPor:miNombre(), verificadoEn:TS()}));
+    const notas=[...new Set(cobros.filter(c=>ids.includes(c.id)).map(c=>c.notaId))];
+    notas.forEach(nid=>{
+      const n=notaPorId(nid), quedan=C.cobros.some(c=>c.notaId===nid && !ids.includes(c.id));
+      if(n && n.saldo<=0.004 && !quedan) b.update(db.collection(CT.notas).doc(nid),{abierta:false, verificadaPor:miNombre(), actualizadoEn:TS()});
+    });
+    b.commit().catch(err=>toast('No se guardó: '+errorTexto(err),6000));
+    cerrarModal(); toast(Math.abs(dif)<0.01?`Recibido ✓ ${$$(v)} cuadra`:`Recibido: ${dif<0?'faltan':'sobran'} ${$$(Math.abs(dif))}`,5000);
+  };
+}
+
+/* ---------- Resumen en Inicio (dueño) ---------- */
+function pintarMiniCortes(){
+  const n=el('miniCortes'); if(!n || !esDueno()) return;
+  const rev=C.cortes.filter(c=>c.estado==='revision').length, sobre=suma(C.cobros,'efectivo');
+  const pend=C.notas.filter(x=>x.estado!=='cancelada' && x.saldo>0.004), viejas=pend.filter(x=>diasDesde(x.fecha)>DIAS_ALERTA_XC).length;
+  n.innerHTML=`<div class="kpis" style="cursor:pointer">
+    <div class="kpi ${rev?'alerta':''}"><div class="et">Cortes por revisar</div><div class="v">${rev}</div></div>
+    <div class="kpi ${viejas?'alerta':''}"><div class="et">X COBRAR · sobres</div><div class="v" style="font-size:17px">${$$(suma(pend,'saldo'))}</div><div style="font-size:12px;color:var(--gris)">sobres ${$$(sobre)}${viejas?` · ${viejas} atrasada${viejas===1?'':'s'}`:''}</div></div></div>`;
+  n.onclick=()=>{ C.tab = rev ? 'cortes' : 'xc'; irA('cortes'); };
+}
+
 /* ================= Teclado: que no tape el formulario ================= */
 function setTeclado(px){
   document.documentElement.style.setProperty('--kb', Math.max(0,Math.round(px))+'px');
@@ -2316,6 +3231,7 @@ document.addEventListener('visibilitychange',()=>{
   if(['capturar','apartado'].includes(S.pantalla)) render();            // refresca la fecha de hoy sin perder lo escrito
   if(!esDueno() && B.mes!==mesDe(hoy())){ B.mes=mesDe(hoy()); B.form=null; suscribirMesBono(); }
   if(S.pantalla==='bono' && B.form && !B.form._sucio){ B.form=null; render(); }
+  if(S.pantalla==='cortes' && C.tab==='dia' && C._fechaAuto && C.fecha<hoy() && !(C.dia&&C.dia._sucio)){ C.fecha=hoy(); C.dia=null; render(); }
 });
 
 /* ================= Service worker (solo web) ================= */

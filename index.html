@@ -192,7 +192,7 @@ const firebaseConfig = {
   appId: "1:275450861884:web:00b38ecff8970d573ba639"
 };
 
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 const DOMINIO_USUARIOS = 'gastosmp.app';   // usuario "manuel" → manuel@gastosmp.app (interno)
 const COL = { usuarios:'gastos_usuarios', catalogo:'gastos_catalogo', registros:'gastos_registros', config:'gastos_config', login:'gastos_login',
   apartados:'apartados_registros', cajaMov:'caja_chica_mov',
@@ -2620,6 +2620,8 @@ function modalCobro(id){
   const f={ef:String(n.saldo), tj:'', tr:'', gastos:[]};
   abrirModal(`<h2>Pago de nota #${esc(n.folio)}</h2>
     <p class="sub" style="margin:0">Saldo ${$$(n.saldo)}${n.unidad?' · '+esc(n.unidad):''}</p>
+    <label for="pFecha">Fecha del pago (el día que entró a la terminal, banco o sobre)</label>
+    <input id="pFecha" type="date" value="${hoy()}" min="${esc(n.fecha)}" max="${hoy()}">
     <label for="pEf">Efectivo recibido (va al sobre)</label><input id="pEf" class="monto" inputmode="decimal" value="${esc(f.ef)}">
     <div class="fila">
       <div><label for="pTj">Tarjeta</label><input id="pTj" inputmode="decimal" placeholder="$0.00"></div>
@@ -2661,10 +2663,17 @@ function modalCobro(id){
     pintarRes(); }));
   el('pAddG').onclick=()=>{ if(!conceptos.length) return toast('No hay conceptos de gasto disponibles.'); f.gastos.push({conceptoId:conceptos[0].id, monto:''}); pintarGastos(); el('pGastos').querySelector(`[data-gm="${f.gastos.length-1}"]`)?.focus(); };
   el('pNo').onclick=()=>detalleNota(id);
-  el('pSi').onclick=()=>{
+  el('pSi').onclick=async()=>{
     const x=leer(), e=el('pErr'); e.textContent='';
     if([x.ef,x.tj,x.tr].some(v=>!(v>=0)) || x.g.some(g=>!(g.m>0))) return e.textContent='Revisa los montos: deben ser números mayores a cero.';
-    guardarCobro(n,{efectivo:x.ef, tarjeta:x.tj, transferencia:x.tr, gastos:x.g.map(g=>({conceptoId:g.conceptoId, monto:g.m}))}, e);
+    const fecha=el('pFecha').value;
+    if(!fecha || fecha>hoy()) return e.textContent='Revisa la fecha del pago.';
+    if(fecha<n.fecha) return e.textContent=`El pago no puede ser antes de la nota (${fechaCorta(n.fecha)}).`;
+    el('pSi').disabled=true;
+    const cid = fecha<hoy() ? await diaCortado(n.sucursal, fecha) : '';
+    if(cid && !esDueno()){ el('pSi').disabled=false; return e.textContent=`El ${fechaCorta(fecha)} ya tiene corte. Avisa al dueño para que lo registre y recalcule ese corte.`; }
+    if(cid && !(await confirmar('Día con corte',`El ${fechaCorta(fecha)} ya está en un corte. Después de registrar el pago, recalcula ese corte (Cortes → el corte → Editar o recalcular).`,'Registrar','verde'))) return modalCobro(id);
+    guardarCobro(n,{fecha, efectivo:x.ef, tarjeta:x.tj, transferencia:x.tr, gastos:x.g.map(g=>({conceptoId:g.conceptoId, monto:g.m}))}, e);
   };
   pintarGastos(); pintarRes();
 }
@@ -2677,7 +2686,7 @@ function guardarCobro(n, p, errEl){
   if(aplicado>n.saldo+0.004) return fail(`El pago (${$$(aplicado)}) es mayor que el saldo de la nota (${$$(n.saldo)}).`);
   const nuevoSaldo=r2(n.saldo-aplicado), cobrado=r2((n.cobrado||0)+aplicado);
   const estado = nuevoSaldo<=0.004 ? 'liquidada' : 'abonada';
-  const b=db.batch(), cRef=db.collection(CT.cobros).doc(), u=unidadPorId(n.unidadId), f=hoy();
+  const b=db.batch(), cRef=db.collection(CT.cobros).doc(), u=unidadPorId(n.unidadId), f=p.fecha||hoy();
   gastos.forEach(g=>{
     const gRef=db.collection(COL.registros).doc(); g.gastoId=gRef.id;
     b.set(gRef,{fecha:f, mes:mesDe(f), sucursal:n.sucursal, conceptoId:g.conceptoId, conceptoNombre:g.conceptoNombre, grupo:g.grupo,
@@ -2692,7 +2701,7 @@ function guardarCobro(n, p, errEl){
   b.commit().catch(e=>toast('No se guardó el pago: '+errorTexto(e),6000));
   cerrarModal();
   toast(ef>0 ? `Pago registrado ✓ Pon ${$$(ef)} en el sobre de cobranza${nuevoSaldo>0.004?` · resta ${$$(nuevoSaldo)}`:''}` : `Pago registrado ✓${nuevoSaldo>0.004?` · resta ${$$(nuevoSaldo)}`:''}`, 5000);
-  if((tj>0||tr>0) && C.dias.every(d=>d.id!==`${n.sucursal}_${f}`)) diaCortado(n.sucursal,f).then(cid=>{ if(cid) toast('Ojo: el día de hoy ya tiene corte; este pago con tarjeta/transferencia quedará fuera. Avisa al dueño.',7000); });
+  if(f===hoy() && (tj>0||tr>0) && !esDueno() && C.dias.every(d=>d.id!==`${n.sucursal}_${f}`)) diaCortado(n.sucursal,f).then(cid=>{ if(cid) toast('Ojo: hoy ya tiene corte; este pago con tarjeta/transferencia quedará fuera. Avisa al dueño.',7000); });
 }
 async function borrarCobro(c){
   if(!c) return;

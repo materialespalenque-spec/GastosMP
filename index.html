@@ -192,7 +192,7 @@ const firebaseConfig = {
   appId: "1:275450861884:web:00b38ecff8970d573ba639"
 };
 
-const VERSION = '1.5.3';
+const VERSION = '1.5.4';
 const DOMINIO_USUARIOS = 'gastosmp.app';   // usuario "manuel" → manuel@gastosmp.app (interno)
 const COL = { usuarios:'gastos_usuarios', catalogo:'gastos_catalogo', registros:'gastos_registros', config:'gastos_config', login:'gastos_login',
   apartados:'apartados_registros', cajaMov:'caja_chica_mov',
@@ -3036,14 +3036,28 @@ function modalNuevoCorte(pre){
     const dif=r2(v-nc.esperado);
     if(Math.abs(dif)>=1 && com.length<5) return e.textContent='Hay diferencia: explica en el comentario qué pasó (aunque sea "no sabemos").';
     if(!(await confirmarEnModal(`${esDueno()?'Cerrar':'Enviar'} corte del ${fCorta(nc.desde)} al ${fCorta(nc.hasta)}: esperado ${$$(nc.esperado)}, contado ${$$(v)} (${Math.abs(dif)<0.01?'cuadra':(dif<0?'faltan ':'sobran ')+$$(Math.abs(dif))}). Después ya no se pueden cambiar esos días${esDueno()?'':' sin el dueño'}.`))) return;
-    const ref=db.collection(CT.cortes).doc(), b=db.batch(), cerrar=esDueno();
-    b.set(ref,{sucursal:suc, desde:nc.desde, hasta:nc.hasta, mes:mesDe(nc.hasta), t:nc.t, esperado:nc.esperado, contado:r2(v), diferencia:dif,
-      comentario:com, aclaraciones:[], estado:cerrar?'cerrado':'revision', editado:false, ...quien(), creadoEn:TS(),
-      ...(cerrar?{cerradoPor:miNombre(), cerradoEn:TS()}:{})});
-    vincular(b, ref.id, nc);
-    if(cerrar) nc.sinConfirmar.forEach(r=>b.update(db.collection(CT.retiros).doc(r.id),{confirmado:true, confirmadoPor:miNombre(), confirmadoEn:TS()}));
-    bitCorte(b, ref.id, suc, cerrar?'Hizo y cerró el corte':'Envió corte a revisión', `Esperado ${$$(nc.esperado)} · contado ${$$(v)} · diferencia ${$$(dif)}`, [], com);
-    b.commit().catch(err=>toast('No se guardó el corte: '+errorTexto(err),7000));
+    const ref=db.collection(CT.cortes).doc(), cerrar=esDueno();
+    el('kSi').disabled=true; el('kSi').textContent='Guardando…';
+    try{
+      // Transacción: si otra persona ya hizo el corte de esos días (p. ej. dueño y encargado al mismo tiempo), no se duplica
+      await db.runTransaction(async tx=>{
+        const snaps=await Promise.all(nc.dias.map(d=>tx.get(db.collection(CT.dias).doc(d.id))));
+        const ocupados=snaps.filter(x=>x.exists && x.data().corteId);
+        if(ocupados.length){ const e=new Error('ya-cortado'); e.dias=ocupados.map(x=>fCorta(x.data().fecha)); throw e; }
+        tx.set(ref,{sucursal:suc, desde:nc.desde, hasta:nc.hasta, mes:mesDe(nc.hasta), t:nc.t, esperado:nc.esperado, contado:r2(v), diferencia:dif,
+          comentario:com, aclaraciones:[], estado:cerrar?'cerrado':'revision', editado:false, ...quien(), creadoEn:TS(),
+          ...(cerrar?{cerradoPor:miNombre(), cerradoEn:TS()}:{})});
+        vincular(tx, ref.id, nc);
+        if(cerrar) nc.sinConfirmar.forEach(r=>tx.update(db.collection(CT.retiros).doc(r.id),{confirmado:true, confirmadoPor:miNombre(), confirmadoEn:TS()}));
+        bitCorte(tx, ref.id, suc, cerrar?'Hizo y cerró el corte':'Envió corte a revisión', `Esperado ${$$(nc.esperado)} · contado ${$$(v)} · diferencia ${$$(dif)}`, [], com);
+      });
+    }catch(err){
+      el('kSi').disabled=false; el('kSi').textContent=cerrar?'Cerrar corte':'Enviar a revisión';
+      e.textContent = err.message==='ya-cortado'
+        ? `Alguien más ya hizo el corte de ${err.dias.join(', ')} hace un momento. Cancela y revisa la lista de cortes.`
+        : 'No se guardó el corte: '+errorTexto(err)+'. Revisa tu conexión e inténtalo otra vez.';
+      return;
+    }
     S.bloqueaModal=false; cerrarModal(); toast(cerrar?'Corte cerrado ✓':'Corte enviado al dueño ✓',4000);
   };
   calc();

@@ -192,7 +192,7 @@ const firebaseConfig = {
   appId: "1:275450861884:web:00b38ecff8970d573ba639"
 };
 
-const VERSION = '1.5.1';
+const VERSION = '1.5.2';
 const DOMINIO_USUARIOS = 'gastosmp.app';   // usuario "manuel" → manuel@gastosmp.app (interno)
 const COL = { usuarios:'gastos_usuarios', catalogo:'gastos_catalogo', registros:'gastos_registros', config:'gastos_config', login:'gastos_login',
   apartados:'apartados_registros', cajaMov:'caja_chica_mov',
@@ -2868,6 +2868,73 @@ function problemasCorte(nc){
   return '';
 }
 
+/* ---------- Ticket de corte para impresora térmica (texto, no imagen) ---------- */
+const sinAcentos=s=>String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^\x20-\x7E\n]/g,'');
+const mTk=n=>(n<0?'-':'')+'$'+Math.abs(Math.round((n||0)*100)/100).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+function ticketCorte(c,W){
+  const L=[], lin=ch=>L.push(ch.repeat(W)), cen=t=>{ t=sinAcentos(t).slice(0,W); L.push(' '.repeat(Math.max(0,Math.floor((W-t.length)/2)))+t); };
+  const par=(izq,der)=>{ izq=sinAcentos(izq); der=sinAcentos(der); const esp=W-der.length-1;
+    if(izq.length>esp){ L.push(izq.slice(0,W)); L.push(' '.repeat(Math.max(0,W-der.length))+der); } else L.push(izq+' '.repeat(W-izq.length-der.length)+der); };
+  const txt=t=>{ let r=sinAcentos(t); while(r.length>W){ let k=r.lastIndexOf(' ',W); if(k<=0) k=W; L.push(r.slice(0,k)); r=r.slice(k).trimStart(); } if(r) L.push(r); };
+  const t=c.t||{}, tjV=r2((t.tarjetaTerminal||0)-(t.tarjetaCobros||0)), trV=r2((t.transfTotal||0)-(t.transfCobros||0));
+  const f=x=>{ const [y,m,d]=x.split('-'); return `${d}/${m}/${y.slice(2)}`; };
+  cen('MATERIALES PALENQUE'); cen('CORTE DE CAJA'); lin('=');
+  par('Sucursal:',c.sucursal||''); par('Periodo:',c.desde===c.hasta?f(c.desde):`${f(c.desde)} al ${f(c.hasta)}`);
+  par('Estado:',c.estado==='cerrado'?'CERRADO':'EN REVISION'); lin('-');
+  par(`Ventas SICAR (${t.nDias||0} d)`,mTk(t.ventas));
+  par('(-) Tarjeta',mTk(tjV)); par('(-) Transferencias',mTk(trV));
+  par(`(-) X COBRAR (${t.nNotas||0})`,mTk(t.xcobrar)); par(`(-) Gastos caja (${t.nGastos||0})`,mTk(t.gastos));
+  if(t.apartado) par('(-) Apartado creditos',mTk(t.apartado));
+  if(t.retiros) par(`(-) Retiros (${t.nRetiros||0})`,mTk(t.retiros));
+  lin('-'); par('EFECTIVO ESPERADO',mTk(c.esperado));
+  if(c.contado!=null){
+    const dif=r2(c.contado-c.esperado), acl=suma(c.aclaraciones||[],'monto');
+    par('EFECTIVO CONTADO',mTk(c.contado)); lin('=');
+    par(Math.abs(dif)<0.005?'DIFERENCIA':dif>0?'SOBRANTE':'FALTANTE',mTk(Math.abs(dif)));
+    if(acl>0){ par('Aclarado',mTk(acl)); par('Sin aclarar',mTk(Math.max(0,Math.abs(dif)-acl))); }
+  }
+  if(t.cobrosEfectivo){ lin('-'); txt(`Cobros X COBRAR en efectivo: ${mTk(t.cobrosEfectivo)} (van al sobre de cobranza)`); }
+  if(c.comentario){ lin('-'); txt('Comentario: '+c.comentario); }
+  (c.aclaraciones||[]).forEach(a=>{ lin('-'); txt(`Aclarado ${mTk(a.monto)}: ${a.texto||''}`); });
+  lin('-'); txt('Hizo el corte: '+(c.creadoPorNombre||'')); if(c.cerradoPor) txt('Cerro: '+c.cerradoPor);
+  const ah=new Date(); txt(`Impreso: ${String(ah.getDate()).padStart(2,'0')}/${String(ah.getMonth()+1).padStart(2,'0')}/${String(ah.getFullYear()).slice(2)} ${String(ah.getHours()).padStart(2,'0')}:${String(ah.getMinutes()).padStart(2,'0')}`);
+  L.push(''); L.push(''); L.push('Firma encargado:'); L.push(''); L.push('_'.repeat(Math.min(W,28)));
+  L.push(''); L.push('Firma dueno:'); L.push(''); L.push('_'.repeat(Math.min(W,28)));
+  L.push(''); L.push(''); L.push('');
+  return L.join('\n');
+}
+function modalImprimirCorte(c){
+  let mm=lsGet('gmp_ticket_mm')==='80'?'80':'58';
+  const W=()=>mm==='80'?48:32;
+  abrirModal(`<h2>Imprimir ticket</h2>
+    <div class="fila" style="align-items:center"><label style="margin:0">Papel</label><select id="tkMm" style="flex:none;width:auto"><option value="58" ${mm==='58'?'selected':''}>58 mm</option><option value="80" ${mm==='80'?'selected':''}>80 mm</option></select></div>
+    <pre id="tkPrev" style="font-family:'Courier New',monospace;font-size:12px;line-height:1.25;background:#fff;color:#000;border:1px solid var(--borde);border-radius:8px;padding:10px;overflow-x:auto;margin:10px 0"></pre>
+    ${esNativo?`<button class="btn" id="tkRaw">🖨️ Imprimir (app RawBT)</button>`:`<button class="btn" id="tkPrint">🖨️ Imprimir</button>`}
+    <button class="btn sec" id="tkCopy">Copiar texto</button>
+    <p class="sub" style="margin:8px 2px 0">${esNativo?'Se envía como texto a la app RawBT, que imprime en tu impresora térmica Bluetooth. Si usas otra app de impresión, toca "Copiar texto" y pégalo ahí.':'Elige tu impresora térmica. En la ventana de impresión: márgenes "Ninguno" y escala 100%.'}</p>
+    <button class="btn sec" id="tkCer">Cerrar</button>`);
+  const pinta=()=>{ el('tkPrev').textContent=ticketCorte(c,W()); };
+  pinta();
+  el('tkMm').onchange=e=>{ mm=e.target.value; try{ localStorage.setItem('gmp_ticket_mm',mm); }catch(_){} pinta(); };
+  el('tkCer').onclick=cerrarModal;
+  el('tkCopy').onclick=async()=>{ const tx=ticketCorte(c,W()); try{ await navigator.clipboard.writeText(tx); toast('Texto copiado ✓'); }
+    catch(_){ const a=document.createElement('textarea'); a.value=tx; document.body.appendChild(a); a.select(); try{ document.execCommand('copy'); toast('Texto copiado ✓'); }catch(e){ toast('No se pudo copiar'); } a.remove(); } };
+  if(el('tkRaw')) el('tkRaw').onclick=()=>{ const tx=ticketCorte(c,W()); window.location.href='rawbt:base64,'+btoa(tx); };
+  if(el('tkPrint')) el('tkPrint').onclick=()=>imprimirTextoTermico(ticketCorte(c,W()), mm);
+}
+function imprimirTextoTermico(texto,mm){
+  const ifr=document.createElement('iframe'); ifr.style.cssText='position:fixed;right:0;bottom:0;width:0;height:0;border:0';
+  document.body.appendChild(ifr);
+  const d=ifr.contentWindow.document;
+  d.open(); d.write(`<!doctype html><html><head><meta charset="utf-8"><title>Corte</title><style>
+    @page{size:${mm}mm auto;margin:0}
+    html,body{margin:0;padding:0;background:#fff}
+    pre{margin:0;padding:2mm 1mm;font-family:'Courier New',Courier,monospace;font-size:${mm==='80'?'11.5pt':'9pt'};font-weight:700;line-height:1.2;color:#000;white-space:pre}
+  </style></head><body><pre></pre></body></html>`); d.close();
+  d.querySelector('pre').textContent=texto;
+  setTimeout(()=>{ ifr.contentWindow.focus(); ifr.contentWindow.print(); setTimeout(()=>ifr.remove(),2000); },150);
+}
+
 /* ---------- Pestaña CORTES ---------- */
 function pintarListaCortes(){
   const suc=cSuc(), sinCorte=C.dias.filter(d=>d.sucursal===suc), cortes=C.cortes.filter(c=>c.sucursal===suc);
@@ -2968,6 +3035,7 @@ async function detalleCorte(id){
     ${esDueno()&&c.estado==='revision'?`<button class="btn verde" id="kCerrar">Revisar y cerrar</button><button class="btn peligro" id="kDev">Devolver al encargado</button>`:''}
     ${esDueno()&&c.estado==='cerrado'?`<div class="fila"><button class="btn sec" id="kEdit">Editar o recalcular</button><button class="btn sec" id="kAcl">Aclarar diferencia</button></div>`:''}
     ${esDueno()?`<button class="btn sec" id="kDias">Días del corte</button>`:''}
+    <button class="btn sec" id="kImp">🖨️ Imprimir ticket</button>
     <div class="titulo" style="margin-top:16px">Registro de cambios</div><div id="kBit"><div class="vacio" style="padding:10px">Cargando…</div></div>
     <button class="btn sec" id="kCer">Cerrar</button>`);
   el('kCer').onclick=cerrarModal;
@@ -2976,6 +3044,7 @@ async function detalleCorte(id){
   el('kEdit')&&(el('kEdit').onclick=()=>editarCorte(c));
   el('kAcl')&&(el('kAcl').onclick=()=>aclararCorte(c));
   el('kDias')&&(el('kDias').onclick=()=>diasCorte(c));
+  el('kImp').onclick=()=>modalImprimirCorte(c);
   let q=db.collection(CT.bit).where('corteId','==',id); if(!esDueno()) q=q.where('sucursal','==',c.sucursal);
   try{
     const s=await q.get(); if(!el('kBit')) return;
